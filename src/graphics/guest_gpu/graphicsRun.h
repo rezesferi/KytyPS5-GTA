@@ -7,6 +7,7 @@
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/scout.h"
 
 #include <array>
 #include <atomic>
@@ -96,6 +97,7 @@ private:
 		bool                      blocked         = false;
 		bool                      yielded         = false;
 		uint64_t                  flip_request_id = 0;
+		uint64_t                  scout_sequence  = 0; // queue 0's command submissions, numbered (scout.h)
 	};
 
 	void              Enqueue(Submission submission);
@@ -133,6 +135,8 @@ private:
 
 	uint64_t        m_submit_id = 0;
 	std::atomic_int m_done_num  = 0;
+	uint64_t        m_scout_sequence = 0;
+	bool            m_scout_reset    = false;
 
 	// Command processor thread: the guest memory the blocked front submission of each queue
 	// waits on (empty when it does not wait on memory).
