@@ -175,6 +175,13 @@ static_assert(sizeof(Ticket) <= 4096);
 // made none; and the draw's packet (the ticket's identity).
 [[nodiscard]] const Ticket* Current();
 [[nodiscard]] uint64_t      CurrentPacket();
+// KYTY_SCOUT=3, this tree's pipelined GPU: no scout thread and no walk of the stream. The resolve thread, which takes
+// every operation in order with the registers it executes with, evaluates a table draw's ticket from the draw's own
+// shader registers (`key`: TableTry's pair key, `key_hash` its hash; the stages' user data) into `ticket`, a slot of
+// the pipeline's own ring that the operation carries to the execution thread. The host write clock and the views'
+// directory are the scout's. False: no view of the pair, or an evaluation the flat path does not make.
+[[nodiscard]] bool EvaluateAhead(const std::array<uint64_t, 3>& key, uint64_t key_hash, std::span<const uint32_t> gs_user,
+                                 std::span<const uint32_t> ps_user, Ticket& ticket);
 
 // Why the scout made no ticket for a draw (it notes one per draw packet it reached).
 enum class Reason : uint8_t {

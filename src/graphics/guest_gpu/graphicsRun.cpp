@@ -26,6 +26,8 @@
 #include "kernel/memory.h"
 #include "libs/errno.h"
 
+#include <xxhash.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -445,10 +447,33 @@ void GuestGpu::ResolveThread() {
 		} else {
 			PipelineCache::RetireAheadGuestWrites(m_executed.Load());
 		}
-		// A draw whose shader pair's last table try drew it gets no resolution unless a try of the pair was refused lately.
+		// A draw whose shader pair's last table try drew it gets its table evaluation ahead (KYTY_SCOUT=3), and no
+		// resolution unless a try of the pair was refused lately.
 		uint32_t table_hint = 0;
 		if (operation->kind == GpuOperationKind::DrawIndex || operation->kind == GpuOperationKind::DrawIndirect) {
 			table_hint = executor.TableHint(*operation->state.shaders);
+			if ((table_hint & 1u) != 0 && Scout::Mode() == 3 && Scout::Running()) {
+				const auto& shaders = *operation->state.shaders;
+				const auto& vs      = shaders.GetVs();
+				const auto& ps      = shaders.GetPs();
+				int32_t     start   = -1;
+				if (operation->kind == GpuOperationKind::DrawIndirect) {
+					ShaderIndirectOffsets offsets;
+					if (IndirectDrawOffsets(operation->draw_indirect.registers, offsets) &&
+					    (offsets.vertex != ShaderIndirectOffsets::None || offsets.instance != ShaderIndirectOffsets::None))
+						start = static_cast<int32_t>(uint32_t {offsets.instance} << 8u | offsets.vertex);
+				}
+				const std::array<uint64_t, 3> key {vs.es_regs.data_addr, ps.ps_regs.data_addr, static_cast<uint32_t>(start)};
+				auto& ticket = m_table_tickets[m_table_ticket_next & (TableTicketRing - 1)];
+				if (Scout::EvaluateAhead(
+				        key, XXH3_64bits(key.data(), sizeof(key)),
+				        {vs.gs_user_sgpr.value, std::min<uint32_t>(vs.gs_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX)},
+				        {ps.ps_user_sgpr.value, std::min<uint32_t>(ps.ps_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX)},
+				        ticket)) {
+					operation->table_ticket = &ticket;
+					m_table_ticket_next++;
+				}
+			}
 		}
 		if ((operation->kind == GpuOperationKind::DrawIndex ||
 		     operation->kind == GpuOperationKind::DrawIndirect) &&
@@ -469,6 +494,20 @@ void GuestGpu::ResolveThread() {
 				operation->resolved = executor.ResolveDrawAhead(
 				    *operation->state.context, *operation->state.user_config,
 				    *operation->state.shaders, offsets, true);
+			}
+		} else if (operation->kind == GpuOperationKind::DispatchDirect && operation->dispatch.mode == 0x41u &&
+		           Scout::Mode() == 3 && Scout::Running() &&
+		           executor.TableDispatchHint(operation->state.shaders->GetCs())) {
+			// A dispatch the table serves, most likely: its table evaluation ahead (as a table draw's) and no
+			// resolution.
+			const auto&                   cs  = operation->state.shaders->GetCs();
+			const std::array<uint64_t, 3> key {cs.cs_regs.data_addr, 0, 0xffffffffu};
+			auto& ticket = m_table_tickets[m_table_ticket_next & (TableTicketRing - 1)];
+			if (Scout::EvaluateAhead(key, XXH3_64bits(key.data(), sizeof(key)),
+			                         {cs.cs_user_sgpr.value, std::min<uint32_t>(cs.cs_regs.user_sgpr, HW::UserSgprInfo::SGPRS_MAX)},
+			                         {}, ticket)) {
+				operation->table_ticket = &ticket;
+				m_table_ticket_next++;
 			}
 		} else if (operation->kind == GpuOperationKind::DispatchDirect) {
 			const uint32_t groups[] = {operation->dispatch.thread_group_x,

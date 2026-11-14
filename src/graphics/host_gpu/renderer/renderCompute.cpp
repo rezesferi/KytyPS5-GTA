@@ -442,9 +442,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	// A dispatch of a shader pair that learned its table program (tableXpr.inc; KYTY_TABLE_DISPATCH).
 	if (!use_thread_dimensions &&
 	    TableDispatch(buffer, thread_group_x, thread_group_y, thread_group_z, mode, async_compute)) {
+		TableNoteDispatched(cs_regs, true);
 		m_resolved_draw = nullptr;
 		return;
 	}
+	TableNoteDispatched(cs_regs, false);
 	m_context.GetImageHeap().BeginDraw();
 	const ShaderModule* compute_module = nullptr;
 	if (!TakeResolvedDispatch(input_info, compute_module)) {

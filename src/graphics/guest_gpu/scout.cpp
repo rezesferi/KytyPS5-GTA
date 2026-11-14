@@ -26,12 +26,11 @@
 #include <xxhash.h>
 
 namespace {
-// KYTY_SCOUT (0 off, 1 tickets used, 2 verifier). chenxiao07's default is on; here it is off: his scout walks the stream
-// ahead of a render thread that also processes the commands, and with this tree's pipelined GPU only a third of the draw
-// packets get a ticket.
+// KYTY_SCOUT: 0 off, 1 the scout thread's tickets used, 2 its verifier, 3 (the default here) the tickets are made by the
+// resolve thread (EvaluateAhead), which sees every operation with its exact registers.
 uint32_t ScoutModeFromEnvironment() {
 	const char* value = std::getenv("KYTY_SCOUT");
-	return value != nullptr && value[0] >= '0' && value[0] <= '2' && value[1] == '\0' ? static_cast<uint32_t>(value[0] - '0') : 0u;
+	return value != nullptr && value[0] >= '0' && value[0] <= '3' && value[1] == '\0' ? static_cast<uint32_t>(value[0] - '0') : 3u;
 }
 } // namespace
 
@@ -826,6 +825,27 @@ void Stop() {
 	for (auto& entry: g_directory) delete entry.exchange(nullptr);
 	for (auto* view: g_retired) delete view;
 	g_retired.clear();
+}
+
+bool EvaluateAhead(const std::array<uint64_t, 3>& key, uint64_t key_hash, std::span<const uint32_t> gs_user,
+                   std::span<const uint32_t> ps_user, Ticket& ticket) {
+	static auto* const state = new State {}; // (the resolve thread's)
+	bool               made  = false;
+	const auto*        view  = g_directory[key_hash & (DirectoryEntries - 1)].load(std::memory_order_seq_cst);
+	if (view != nullptr && view->key == key) {
+		auto& registers   = state->registers;
+		registers.gs_user = {};
+		registers.ps_user = {};
+		std::copy_n(gs_user.begin(), std::min<size_t>(gs_user.size(), registers.gs_user.size()), registers.gs_user.begin());
+		std::copy_n(ps_user.begin(), std::min<size_t>(ps_user.size(), registers.ps_user.size()), registers.ps_user.begin());
+		ticket.sequence = 0;
+		ticket.ordinal  = 0;
+		ticket.packet   = 0;
+		made            = Evaluate(*state, *view, ticket) == Loss::None;
+	}
+	// (No view is held past this point: the ones retired meanwhile may go.)
+	Quiesce();
+	return made;
 }
 
 void Feed(uint64_t sequence, std::span<const uint32_t> commands, bool constant, bool reset) {

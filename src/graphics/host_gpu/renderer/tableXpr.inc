@@ -3102,6 +3102,23 @@ uint32_t RenderExecutor::TableHint(const HW::Shader& shaders) const noexcept {
 	return m_table_mixed_until[slot].load(std::memory_order_relaxed) < m_context.FrameNumber() ? 1u : 3u;
 }
 
+// Whether the last plain dispatch of the compute stage's code went through its table program (TableDispatch): the
+// resolve thread makes its table evaluation ahead instead of resolving it (KYTY_SCOUT=3).
+bool RenderExecutor::TableDispatchHint(const HW::ComputeShaderInfo& cs) const noexcept {
+	if (TableXprMode() == 0 || kyty_local_table_dispatch_mode.load(std::memory_order_relaxed) == 0) return false;
+	const auto tag = (cs.cs_regs.data_addr * 0x9e3779b97f4a7c15ull) | 1ull;
+	return m_table_dispatched[(tag >> 40u) & (m_table_dispatched.size() - 1)].load(std::memory_order_relaxed) == tag;
+}
+void RenderExecutor::TableNoteDispatched(const HW::ComputeShaderInfo& cs, bool tabled) noexcept {
+	const auto tag  = (cs.cs_regs.data_addr * 0x9e3779b97f4a7c15ull) | 1ull;
+	auto&      slot = m_table_dispatched[(tag >> 40u) & (m_table_dispatched.size() - 1)];
+	if (tabled) {
+		if (slot.load(std::memory_order_relaxed) != tag) slot.store(tag, std::memory_order_relaxed);
+	} else if (slot.load(std::memory_order_relaxed) == tag) {
+		slot.store(0, std::memory_order_relaxed);
+	}
+}
+
 bool RenderExecutor::TableLikely(const HW::Shader& shaders) const noexcept {
 	if (TableXprMode() == 0) return false;
 	const auto tag  = TableLikelyTag(shaders);
@@ -3309,6 +3326,9 @@ void RenderExecutor::TableDispatchLearn(const HW::ComputeShaderInfo& cs, const S
 	pair.code_hashes[0] = ShaderHashAt(pair.vs);
 	pair.pipeline    = pipeline;
 	TableRuns(pair);
+#if KYTY_CX_SCOUT
+	TableScoutPublish(pair); // (the resolve thread evaluates this pair's dispatches ahead: KYTY_SCOUT=3)
+#endif
 }
 
 // A plain dispatch from the shader pair's table program (see TableDispatchLearn): the slots and buffers of the
@@ -3354,8 +3374,20 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	    std::span<const uint32_t> {}};
 	std::optional<LiveCensus::Scope> phase;
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 1);
-	if (!TableEvaluate(pair, user_data)) return false;
-	TableGather(pair, user_data);
+	// KYTY_SCOUT=3: the evaluation the resolve thread made for this dispatch's registers, when its ticket holds (as a
+	// table draw's).
+#if KYTY_CX_SCOUT
+	const auto* scout = Scout::Mode() == 3 && Scout::Running() && m_table_ticket != nullptr
+	                        ? TableScoutTicket(pair, user_data, 1, m_context, static_cast<const Scout::Ticket*>(m_table_ticket))
+	                        : nullptr;
+	if (scout != nullptr) {
+		TableScoutApply(table, pair, *scout, 1);
+	} else
+#endif
+	{
+		if (!TableEvaluate(pair, user_data)) return false;
+		TableGather(pair, user_data);
+	}
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 2);
 	auto* set = TableSet(buffer, pair, nullptr, nullptr);
