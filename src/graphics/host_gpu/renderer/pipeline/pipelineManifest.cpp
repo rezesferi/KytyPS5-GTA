@@ -2044,13 +2044,17 @@ uint32_t FindShaderPrograms(std::span<const uint8_t> data, Found&& found) {
 // The code of the listed shaders that neither the store nor the guest has given yet, from the
 // game's files: every file is searched for shader binaries, whatever its format (a game keeps
 // them in packages of its own, mostly as they are; those inside compressed packages are not
-// found, and wait until the guest maps them). First, kinds of file (by extension) in which a
-// sample holds none are left out, so that a game's textures, audio and video are not read. Then,
-// while listed code is still missing, what that left out is probed with a small window every few
-// MB, and the stretch around a window with shaders is read whole: a game can keep its shaders in
-// one package of a kind whose first packages hold none, or deep inside a package of several GB.
-// It ends as soon as nothing listed is missing. `append` stores each program found that a record
-// waited for. False when there are no files to search.
+// found, and wait until the guest maps them). First, a kind of file (by extension) is left out
+// after a sample in a row without shaders, and a file after as many bytes without one, so that a
+// game's textures, audio and video, and what follows the shaders in a large package, are not read
+// whole. Then, while listed code is still missing, what that left out is probed with a small
+// window every few MB, and the stretch around a window with shaders is read whole: a game can
+// keep its shaders in one package of a kind whose first packages hold none, or deep inside a
+// package of several GB. A kind is not probed any more after many files in a row that gave no
+// missing code (a game can have tens of thousands of small files of a kind, and its shader
+// packages hold more shaders than the manifest lists). It ends as soon as nothing listed is
+// missing. `append` stores each program found that a record waited for. False when there are no
+// files to search.
 bool PipelineCache::ScanGameFiles(const std::stop_token&                                          stop,
                                   const std::function<void(uint64_t, std::span<const uint32_t>)>& append) {
 	auto& state = *m_manifest;
@@ -2066,7 +2070,7 @@ bool PipelineCache::ScanGameFiles(const std::stop_token&                        
 	if (root.empty()) {
 		return false;
 	}
-	// A kind of file is given up after this many files, or bytes, without a shader.
+	// A kind of file is left out after this many files, or bytes, in a row without a shader.
 	constexpr uint32_t SampleFiles = 32;
 	constexpr uint64_t SampleBytes = 256ull << 20u;
 	// Large files are read in pieces that overlap by more than a shader binary takes.
@@ -2078,8 +2082,11 @@ bool PipelineCache::ScanGameFiles(const std::stop_token&                        
 	constexpr uint64_t ProbeStride = 32ull << 20u;
 	constexpr uint32_t RunPiece    = 8u << 20u;
 	constexpr uint64_t RunQuiet    = 16ull << 20u;
-	const auto         start       = std::chrono::steady_clock::now();
-	size_t             listed      = 0;
+	// A kind of file is not probed any more after this many files in a row that gave no missing
+	// code.
+	constexpr uint32_t ProbeFiles = 256;
+	const auto         start      = std::chrono::steady_clock::now();
+	size_t             listed     = 0;
 	{
 		std::scoped_lock lock(state.mutex);
 		listed = state.code.size();
@@ -2131,16 +2138,16 @@ bool PipelineCache::ScanGameFiles(const std::stop_token&                        
 		return !missing;
 	};
 	// Reads `file` from `from` in pieces and searches them. Stops at `end`, or past `reach` once
-	// `quiet` bytes in a row held no shader (with `until_first`, only while none was found).
+	// `quiet` bytes in a row held no shader (`quiet_after` once one was found, when not 0).
 	struct Run {
 		uint64_t end;
 		uint32_t shaders;
+		uint64_t silent; // Bytes at the end without a shader.
 	};
 	const auto read_run = [&](Common::File& file, uint64_t from, uint64_t reach, uint64_t quiet,
-	                          uint64_t end, uint32_t piece, bool until_first) {
-		Run      run {from, 0};
-		size_t   kept   = 0;
-		uint64_t silent = 0;
+	                          uint64_t end, uint32_t piece, uint64_t quiet_after) {
+		Run    run {from, 0, 0};
+		size_t kept = 0;
 		if (!file.Seek(from)) {
 			return run;
 		}
@@ -2156,8 +2163,11 @@ bool PipelineCache::ScanGameFiles(const std::stop_token&                        
 			bytes += size;
 			const auto shaders = search(data);
 			run.shaders += shaders;
-			silent = shaders != 0 ? 0 : silent + size;
-			if (run.end >= reach && silent >= quiet && (!until_first || run.shaders == 0)) {
+			run.silent = shaders != 0 ? 0 : run.silent + size;
+			if (shaders != 0 && quiet_after != 0) {
+				quiet = quiet_after;
+			}
+			if (run.end >= reach && run.silent >= quiet) {
 				break;
 			}
 			kept = std::min<size_t>(data.size(), Overlap);
@@ -2165,15 +2175,22 @@ bool PipelineCache::ScanGameFiles(const std::stop_token&                        
 		}
 		return run;
 	};
+	// Files and bytes of each kind in a row without a shader, and files probed in a row that gave
+	// no missing code.
 	struct Kind {
-		uint32_t files   = 0;
-		uint64_t bytes   = 0;
-		uint32_t shaders = 0;
+		uint32_t files  = 0;
+		uint64_t bytes  = 0;
+		uint32_t probed = 0;
 	};
-	std::unordered_map<std::string, Kind>                   kinds;
-	std::vector<std::filesystem::path>                      folders {root};
+	std::unordered_map<std::string, Kind> kinds;
+	std::vector<std::filesystem::path>    folders {root};
 	// The files the sampling left out, and where it cut others short.
-	std::vector<std::pair<std::filesystem::path, uint64_t>> later;
+	struct Later {
+		std::filesystem::path path;
+		uint64_t              from;
+		Kind*                 kind;
+	};
+	std::vector<Later> later;
 	while (!folders.empty() && !stop.stop_requested() && !nothing_missing()) {
 		const auto folder = std::move(folders.back());
 		folders.pop_back();
@@ -2193,30 +2210,37 @@ bool PipelineCache::ScanGameFiles(const std::stop_token&                        
 			std::ranges::transform(extension, extension.begin(),
 			                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 			auto& kind = kinds[extension];
-			if (kind.shaders == 0 && (kind.files >= SampleFiles || kind.bytes >= SampleBytes)) {
-				later.emplace_back(path, 0);
+			if (kind.files >= SampleFiles || kind.bytes >= SampleBytes) {
+				later.push_back({path, 0, &kind});
 				continue;
 			}
 			Common::File file;
 			if (!file.Open(path, Common::File::Mode::Read)) {
 				continue;
 			}
-			kind.files++;
 			files++;
-			// Until its kind holds shaders, the end of the kind's sample ends the file too.
+			// The end of the kind's sample ends the file too, and after a shader, as many bytes
+			// without one.
 			const auto size = file.Size();
-			const auto run  = read_run(file, 0, 0, kind.shaders == 0 ? SampleBytes - kind.bytes : UINT64_MAX,
-			                           size, Piece, true);
-			kind.bytes += run.end;
-			kind.shaders += run.shaders;
+			const auto run  = read_run(file, 0, 0, SampleBytes - kind.bytes, size, Piece, SampleBytes);
+			if (run.shaders != 0) {
+				kind.files = 0;
+				kind.bytes = run.silent;
+			} else {
+				kind.files++;
+				kind.bytes += run.end;
+			}
 			if (run.end < size) {
-				later.emplace_back(path, run.end);
+				later.push_back({path, run.end, &kind});
 			}
 		}
 	}
-	for (const auto& [path, from]: later) {
+	for (const auto& [path, from, kind]: later) {
 		if (stop.stop_requested() || nothing_missing()) {
 			break;
+		}
+		if (kind->probed >= ProbeFiles) {
+			continue;
 		}
 		Common::File file;
 		if (!file.Open(path, Common::File::Mode::Read)) {
@@ -2224,18 +2248,20 @@ bool PipelineCache::ScanGameFiles(const std::stop_token&                        
 		}
 		files += from == 0 ? 1 : 0;
 		// The shaders around a window that holds some begin after the window before it.
-		const auto size = file.Size();
-		uint64_t   read = from;
+		const auto size   = file.Size();
+		const auto before = provided;
+		uint64_t   read   = from;
 		for (uint64_t at = from; at < size && !stop.stop_requested() && !nothing_missing();) {
 			const auto window = std::min<uint64_t>(size, at + ProbeBytes);
-			if (read_run(file, at, window, 0, window, ProbeBytes, false).shaders == 0) {
+			if (read_run(file, at, window, 0, window, ProbeBytes, 0).shaders == 0) {
 				at += ProbeStride;
 				continue;
 			}
 			const auto begin = std::max(read, at >= from + ProbeStride ? at - ProbeStride + ProbeBytes : from);
-			read             = read_run(file, begin, window, RunQuiet, size, RunPiece, false).end;
+			read             = read_run(file, begin, window, RunQuiet, size, RunPiece, 0).end;
 			at               = std::max(at + ProbeStride, read);
 		}
+		kind->probed = provided != before ? 0 : kind->probed + 1;
 	}
 	ManifestLog("[ShaderScan] game files: {} shaders found ({} of {} listed by the manifest, {} new), {:.1f} s "
 	            "({} files, {:.0f} MB read)",
