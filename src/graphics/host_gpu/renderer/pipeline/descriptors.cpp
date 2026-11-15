@@ -42,6 +42,7 @@
 #include <limits>
 #include <span>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -2289,6 +2290,7 @@ void RenderExecutor::StoreDrawTemplate(uint64_t key, std::span<PreparedBindings*
 	auto& stored        = m_draw_templates->Insert(key);
 	stored.stage_count  = 0;
 	stored.refused_tick = 0;
+	stored.commit_valid = false;
 	for (const auto* prepared: stages) {
 		const auto& snapshot  = *prepared->runtime->resources;
 		auto&       stage     = stored.stages[stored.stage_count++];
@@ -2333,6 +2335,123 @@ void RenderExecutor::StoreDrawTemplate(uint64_t key, std::span<PreparedBindings*
 			stage.image_versions[i] = texture_cache.ImageVersion(binding.image_id);
 		}
 	}
+}
+
+bool RenderExecutor::TemplateCommitsSupported() {
+	static const bool supported = VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPushDescriptorSetWithTemplateKHR != nullptr &&
+	                              VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDescriptorUpdateTemplate != nullptr;
+	return supported;
+}
+
+void RenderExecutor::StoreTemplateCommit(DrawTemplate& stored, const PipelineCache::Pipeline& pipeline) {
+	std::vector<vk::DescriptorUpdateTemplateEntry> entries;
+	entries.reserve(m_descriptor_writes.size());
+	stored.commit_valid = false;
+	stored.commit_data.clear();
+	stored.commit_slots.clear();
+	for (size_t i = 0; i < m_descriptor_writes.size(); i++) {
+		const auto& write = m_descriptor_writes[i];
+		const auto  stage = m_commit_capture_kinds[i].first;
+		const auto  kind  = m_commit_capture_kinds[i].second;
+		const bool  image = write.pImageInfo != nullptr;
+		if (write.pTexelBufferView != nullptr || image == (write.pBufferInfo != nullptr) ||
+		    write.descriptorCount == 0 || write.descriptorCount > UINT16_MAX) {
+			return;
+		}
+		const size_t stride = image ? sizeof(vk::DescriptorImageInfo) : sizeof(vk::DescriptorBufferInfo);
+		const size_t offset = (stored.commit_data.size() + 7u) & ~size_t {7};
+		const size_t bytes  = stride * write.descriptorCount;
+		stored.commit_data.resize(offset + bytes);
+		std::memcpy(stored.commit_data.data() + offset,
+		            image ? static_cast<const void*>(write.pImageInfo) : static_cast<const void*>(write.pBufferInfo),
+		            bytes);
+		entries.push_back({write.dstBinding, write.dstArrayElement, write.descriptorCount, write.descriptorType,
+		                   offset, stride});
+		if (!image) {
+			// Buffer views are the draw's own.
+			stored.commit_slots.push_back({stage, kind, static_cast<uint16_t>(write.descriptorCount),
+			                               static_cast<uint32_t>(offset)});
+		}
+	}
+	// One update template per layout and entries.
+	uint64_t hash = XXH3_64bits(entries.data(), entries.size() * sizeof(vk::DescriptorUpdateTemplateEntry));
+	hash          = XXH3_64bits_withSeed(&pipeline.pipeline_layout, sizeof(pipeline.pipeline_layout), hash);
+	auto& update_template = m_commit_templates[hash];
+	if (!update_template) {
+		vk::DescriptorUpdateTemplateCreateInfo create {};
+		create.descriptorUpdateEntryCount = static_cast<uint32_t>(entries.size());
+		create.pDescriptorUpdateEntries   = entries.data();
+		create.templateType               = vk::DescriptorUpdateTemplateType::ePushDescriptors;
+		create.descriptorSetLayout        = pipeline.descriptor_set_layout;
+		create.pipelineBindPoint          = vk::PipelineBindPoint::eGraphics;
+		create.pipelineLayout             = pipeline.pipeline_layout;
+		create.set                        = 0;
+		if (m_context.GetGraphics().device.createDescriptorUpdateTemplate(&create, nullptr, &update_template) !=
+		    vk::Result::eSuccess) {
+			update_template = nullptr;
+			return;
+		}
+	}
+	stored.commit_template = update_template;
+	stored.commit_layout   = pipeline.pipeline_layout;
+	stored.commit_valid    = true;
+}
+
+void RenderExecutor::CommitTemplateBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
+                                            std::span<PreparedBindings* const> stages, const DrawTemplate& found) {
+	auto                           vk_buffer = buffer.Handle();
+	ShaderRecompiler::IR::PushData push_data;
+	bool                           has_push_data = false;
+	for (const auto* prepared: stages) {
+		const auto& program = prepared->runtime->module->info;
+		if (program.bindings.UsesPushData()) {
+			std::ranges::copy(prepared->shader_data, push_data.dwords.begin() + program.bindings.push_data_start_dword);
+			has_push_data = true;
+		}
+	}
+	if (has_push_data) {
+		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, sizeof(push_data),
+		                        push_data.dwords.data());
+	}
+	m_commit_data.resize(found.commit_data.size());
+	std::memcpy(m_commit_data.data(), found.commit_data.data(), found.commit_data.size());
+	for (const auto& slot: found.commit_slots) {
+		const auto& descriptors = *stages[slot.stage];
+		auto*       views       = m_commit_data.data() + slot.offset;
+		const auto  put         = [&](const vk::DescriptorBufferInfo* source, size_t count) {
+			EXIT_IF(count != slot.count);
+			std::memcpy(views, source, sizeof(vk::DescriptorBufferInfo) * count);
+		};
+		switch (static_cast<BindingKind>(slot.kind)) {
+			case BindingKind::Buffers: put(descriptors.buffers.data(), descriptors.buffers.size()); break;
+			case BindingKind::UniformBuffers:
+				put(descriptors.uniform_buffers.data(), descriptors.uniform_buffers.size());
+				break;
+			case BindingKind::BdaPagetable:
+			case BindingKind::FaultBuffer: {
+				auto&       cache      = m_context.GetBufferCache();
+				const auto* bda_buffer = static_cast<BindingKind>(slot.kind) == BindingKind::BdaPagetable
+				                             ? cache.GetBdaPageTableBuffer()
+				                             : cache.GetFaultBuffer();
+				const vk::DescriptorBufferInfo view {bda_buffer->Handle(), 0, bda_buffer->Size()};
+				put(&view, 1);
+				break;
+			}
+			case BindingKind::MipStats: {
+				const auto&                    counters = m_context.GetLodStats().CounterBuffer();
+				const vk::DescriptorBufferInfo view {counters.Handle(), 0, counters.Size()};
+				put(&view, 1);
+				break;
+			}
+			case BindingKind::FlattenedSrt: put(&descriptors.flattened_srt, 1); break;
+			case BindingKind::ShaderData: put(&descriptors.shader_data_buffer, 1); break;
+			case BindingKind::SharedMemory: put(&descriptors.shared_memory, 1); break;
+			case BindingKind::Gds: put(&descriptors.gds, 1); break;
+			default: EXIT("invalid template commit binding kind %u\n", static_cast<uint32_t>(slot.kind));
+		}
+	}
+	vk_buffer.pushDescriptorSetWithTemplateKHR(found.commit_template, pipeline.pipeline_layout, 0,
+	                                           m_commit_data.data(), m_commit_data.size());
 }
 
 void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages, bool find_buffers) {
@@ -2709,6 +2828,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	m_descriptor_writes.clear();
 	m_descriptor_copies.clear();
 	m_slot_set_writes.clear();
+	m_commit_capture_ok = m_commit_capture != nullptr && pipeline.uses_push_descriptors;
+	m_commit_capture_kinds.clear();
 	size_t image_cursor = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
 	vk::DescriptorBufferInfo                mip_stats_view;
@@ -2727,6 +2848,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	for (auto* prepared: prepared_bindings) {
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
+		const auto  stage_index = static_cast<uint8_t>(
+		    std::ranges::find(prepared_bindings, prepared) - prepared_bindings.begin());
+		if (descriptors.gds.buffer != nullptr || descriptors.table_state != nullptr) {
+			m_commit_capture_ok = false;
+		}
 		if (descriptors.gds.buffer != nullptr) {
 			buffer.EndRendering();
 			const auto barrier       = MakeGdsDependency(descriptors.gds.buffer);
@@ -2934,6 +3060,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				write.pImageInfo = m_descriptor_images.data() + image_start;
 			}
 			m_descriptor_writes.push_back(write);
+			if (m_commit_capture_ok) {
+				m_commit_capture_kinds.emplace_back(stage_index, static_cast<uint8_t>(index));
+			}
 		}
 		for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 			const auto& resource = program.info.images[i];
@@ -3033,6 +3162,10 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		                        sizeof(push_data), push_data.dwords.data());
 	}
 
+	if (m_commit_capture_ok && m_commit_capture_kinds.size() == m_descriptor_writes.size() &&
+	    m_descriptor_copies.empty() && m_slot_set_writes.empty()) {
+		StoreTemplateCommit(*m_commit_capture, pipeline);
+	}
 	if (!m_descriptor_writes.empty()) {
 		if (pipeline.uses_push_descriptors) {
 			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,

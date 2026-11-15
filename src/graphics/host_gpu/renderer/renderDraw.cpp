@@ -2021,7 +2021,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (!mesh_active) {
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
 	}
-	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+	// A draw whose stages bind its template's images pushes the template's descriptors with its own
+	// buffer views (see DrawTemplate::commit_valid); one that has no commit yet records it.
+	if (template_held && state_template != nullptr && state_template->commit_valid &&
+	    state_template->commit_layout == pipeline.pipeline_layout) {
+		CommitTemplateBindings(buffer, pipeline, stages, *state_template);
+	} else {
+		m_commit_capture =
+		    template_held && state_template != nullptr && TemplateCommitsSupported() ? state_template : nullptr;
+		CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+		m_commit_capture = nullptr;
+	}
 	if (store_template) {
 		StoreDrawTemplate(template_key, stages);
 	}

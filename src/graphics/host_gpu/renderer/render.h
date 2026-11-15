@@ -635,6 +635,18 @@ private:
 	[[nodiscard]] bool TakeTemplateTargets(const DrawTemplate& found);
 	void               StoreTemplateTargets(DrawTemplate& stored, const RenderState& rendering,
 	                                        vk::ImageAspectFlags feedback_aspects);
+	// Template commits (see DrawTemplate::commit_valid): CommitBindings() captures the descriptor
+	// writes of m_commit_capture's draw (the binding kind and stage of each), and draws of a
+	// template with a commit push its data with their own buffer views.
+	DrawTemplate*                                              m_commit_capture    = nullptr;
+	bool                                                       m_commit_capture_ok = false;
+	std::vector<std::pair<uint8_t, uint8_t>>                   m_commit_capture_kinds;
+	std::unordered_map<uint64_t, vk::DescriptorUpdateTemplate> m_commit_templates;
+	std::vector<uint8_t>                                       m_commit_data;
+	[[nodiscard]] static bool TemplateCommitsSupported();
+	void StoreTemplateCommit(DrawTemplate& stored, const PipelineCache::Pipeline& pipeline);
+	void CommitTemplateBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
+	                            std::span<PreparedBindings* const> stages, const DrawTemplate& found);
 	// The image set epoch of the last registration or unregistration of an image over the range,
 	// or a later one (as TextureCache::ImageEpochInRegion(), without its lock): the templates
 	// keep their own copy of the epochs, by page, brought up to date from the texture cache's

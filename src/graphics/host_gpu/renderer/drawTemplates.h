@@ -71,6 +71,22 @@ struct DrawTemplate {
 	std::array<uint32_t, RENDER_COLOR_ATTACHMENTS_MAX + 1>     target_versions {};
 	std::array<vk::ImageLayout, RENDER_COLOR_ATTACHMENTS_MAX + 1>  target_layouts {};
 	std::array<vk::AccessFlags2, RENDER_COLOR_ATTACHMENTS_MAX + 1> target_access {};
+
+	// Template commits (push descriptors): the descriptors a draw of the template pushed, as the
+	// data of an update template with the images and samplers in place. The buffer views change
+	// from draw to draw: each slot names where a binding kind of a stage goes in the data. Valid
+	// while the template holds its images, for the pipeline layout it was made for.
+	struct CommitSlot {
+		uint8_t  stage  = 0;
+		uint8_t  kind   = 0;
+		uint16_t count  = 0;
+		uint32_t offset = 0;
+	};
+	bool                         commit_valid = false;
+	vk::PipelineLayout           commit_layout;
+	vk::DescriptorUpdateTemplate commit_template;
+	std::vector<uint8_t>         commit_data;
+	std::vector<CommitSlot>      commit_slots;
 };
 
 // The templates of the execution thread, by key: an open-addressed table that drops everything
@@ -110,6 +126,7 @@ public:
 				slot->stage_count   = 0;
 				slot->pipeline      = nullptr;
 				slot->targets_valid = false;
+				slot->commit_valid  = false;
 				m_count++;
 				return *slot;
 			}
