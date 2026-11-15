@@ -39,6 +39,7 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(tessellation_enabled);
 	KYTY_CFG_SET(occlusion_queries_enabled);
 	KYTY_CFG_SET(relaxed_shader_float);
+	KYTY_CFG_SET(draw_mode);
 	KYTY_CFG_SET(shader_cache_enabled);
 	KYTY_CFG_SET(async_pipelines_enabled);
 	KYTY_CFG_SET(native_ray_tracing_enabled);
@@ -105,6 +106,7 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	// On by default, also in configurations saved before the fork turned it on.
 	occlusion_queries_enabled = s.value("occlusion_queries_enabled", true).toBool();
 	KYTY_CFG_GET(relaxed_shader_float);
+	KYTY_CFG_GET(draw_mode);
 	shader_cache_enabled = s.value("shader_cache_enabled", shader_cache_enabled).toBool();
 	// On by default, also in configurations saved before the option existed.
 	async_pipelines_enabled = s.value("async_pipelines_enabled", true).toBool();

@@ -87,6 +87,10 @@ public:
 	enum class PssrUpscaler { Linear, DLSS, FSR };
 	Q_ENUM(PssrUpscaler)
 
+	// Experiment: the draw templates, the second resolve thread and the per-draw block of small buffers.
+	enum class DrawMode { Original, Experiment };
+	Q_ENUM(DrawMode)
+
 	enum class GameStatus { Unknown, InGame, Logo, DoesntBoot, MainMenu };
 	Q_ENUM(GameStatus)
 
@@ -126,6 +130,7 @@ public:
 	bool                   tessellation_enabled        = true;
 	bool                   occlusion_queries_enabled   = true;
 	bool                   relaxed_shader_float        = false;
+	DrawMode               draw_mode                   = DrawMode::Original;
 	bool                   shader_cache_enabled        = true;
 	bool                   async_pipelines_enabled     = true;
 	bool                   native_ray_tracing_enabled  = false;
@@ -180,6 +185,7 @@ public:
 		tessellation_enabled        = other.tessellation_enabled;
 		occlusion_queries_enabled   = other.occlusion_queries_enabled;
 		relaxed_shader_float        = other.relaxed_shader_float;
+		draw_mode                   = other.draw_mode;
 		shader_cache_enabled        = other.shader_cache_enabled;
 		async_pipelines_enabled     = other.async_pipelines_enabled;
 		native_ray_tracing_enabled  = other.native_ray_tracing_enabled;
