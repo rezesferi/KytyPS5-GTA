@@ -930,6 +930,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	                                                  desc.info.metadata.range.size)))) {
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
+	// A candidate's lookup declines an overlap the cache cannot resolve (another image at the
+	// address that the candidate's extent and layers cannot be a view of) instead of exiting.
+	desc.candidate = candidate;
 	ImageId depth_source;
 	auto    id = table_candidate
 	                 ? texture_cache.FindImageSpeculative(desc, shader_conversion, &depth_source)
@@ -961,9 +964,23 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		if (storage) {
 			EXIT("depth target cannot be bound as a storage image\n");
 		}
-		if (table_candidate &&
+		if (candidate &&
 		    !CheckSampledDepthBinding(resource, descriptor, *image, pixel_format).Supported()) {
-			return DeclineTableView(desc, image->info.pixel_format, pixel_format);
+			if (table_candidate) {
+				return DeclineTableView(desc, image->info.pixel_format, pixel_format);
+			}
+			// The words of a candidate past the T#s the shader selects can start like the T# of
+			// a depth image and go on with other data (Demon's Souls: the scene depth at
+			// 0x276180000 with words 6-7 90700000,00000004): the shader never selects it.
+			static std::atomic_bool reported {false};
+			if (!reported.exchange(true, std::memory_order_relaxed)) {
+				LOGF("Texture: a T# candidate the host cannot sample as depth is bound as a null "
+				     "image (shader 0x%016" PRIx64 ", texture 0x%016" PRIx64
+				     ", T# words 6-7 %08x,%08x)\n",
+				     Common::HackNotice::CurrentShaderSlot(), desc.info.data.address,
+				     descriptor.fields[6], descriptor.fields[7]);
+			}
+			return {.layout = vk::ImageLayout::eGeneral};
 		}
 		ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format,
 		                            desc.info.data.size);
