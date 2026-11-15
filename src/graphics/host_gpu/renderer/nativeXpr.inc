@@ -390,6 +390,12 @@ struct RenderExecutor::NativeXprCache {
 	ProgramResolution                                                 scratch_programs;
 	uint64_t swept_frame    = UINT64_MAX;
 	uint64_t collected_frame = UINT64_MAX;
+	// Draw states leave when no draw used them for StateKeepFrames (NativeXprCollect: every StateSweepFrames, past
+	// StatesKept): their keys hold the render targets' addresses, and entering an area made a few thousand that were
+	// never used again.
+	static constexpr uint64_t StateSweepFrames = 600, StateKeepFrames = 3600;
+	static constexpr size_t   StatesKept       = 2048;
+	uint64_t                  states_swept_frame = UINT64_MAX;
 	uint64_t reported_frame = 0;
 	struct Counters {
 		uint64_t tries = 0, hits = 0, miss_key = 0, miss_state = 0, miss_target = 0, miss_validate = 0,
@@ -646,6 +652,28 @@ void RenderExecutor::NativeXprRetire(std::unique_ptr<NativeXprRecord> record) {
 	--NativeXprState().record_count;
 }
 
+// The draw states no draw used for StateKeepFrames leave. What holds one by its address forgets it: this executor's
+// emission and lookup, its table's last draw and its image sets' transits (TableXpr::epoch moves). Not while a
+// speculation translates or has a result unfinished (kyty_local_speculations_live): it holds them across draws too.
+// False: put off for that, tried again at the next call.
+bool RenderExecutor::NativeXprSweepStates(NativeXprCache& cache, uint64_t frame) {
+	if (Role() != 0 || cache.states.size() <= NativeXprCache::StatesKept) return true;
+	if (kyty_local_speculations_live.load(std::memory_order_seq_cst) != 0) return false;
+	const auto write = CatalogWrite();
+	// (Under the lock: a translation counted after this reads the catalog after the sweep, and sees its epoch.)
+	if (kyty_local_speculations_live.load(std::memory_order_seq_cst) != 0) return false;
+	const size_t before = cache.states.size();
+	std::erase_if(cache.states, [&](const auto& item) {
+		return item.second->UsedFrame() + NativeXprCache::StateKeepFrames < frame;
+	});
+	if (cache.states.size() == before) return true;
+	cache.emit           = {};
+	cache.last_state     = nullptr;
+	cache.last_state_key = 0;
+	TableForgetStates();
+	return true;
+}
+
 // Once per frame: records no draw used for a while leave; the retired sets the GPU is done with
 // are kept for reuse or freed.
 void RenderExecutor::NativeXprCollect() {
@@ -737,6 +765,9 @@ void RenderExecutor::NativeXprCollect() {
 		for (auto* record: old) NativeXprDropRelocated(*record);
 		std::erase_if(cache.refused, [&](const auto& item) { return item.second + NativeXprCache::RefuseFrames <= frame; });
 	}
+	// (Put off while a speculation holds the states: tried at every call until done.)
+	if (frame - cache.states_swept_frame >= NativeXprCache::StateSweepFrames && NativeXprSweepStates(cache, frame))
+		cache.states_swept_frame = frame;
 	if (cache.collected_frame == frame || cache.retired.empty()) return;
 	cache.collected_frame = frame;
 	auto& scheduler       = m_context.GetCommandScheduler();

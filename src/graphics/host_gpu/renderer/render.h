@@ -340,6 +340,7 @@ private:
 	void              NativeXprRetireSet(vk::DescriptorPool pool, vk::DescriptorSet set);
 	void              NativeXprRetire(std::unique_ptr<NativeXprRecord> record);
 	void              NativeXprCollect();
+	bool              NativeXprSweepStates(NativeXprCache& cache, uint64_t frame);
 	bool              NativeXprLearn(const NativeXprRecord& stale, NativeXprRecord& fresh);
 	const char*       NativeXprBindResources(NativeXprRecord& record, std::span<PreparedBindings* const> stages,
 	                                         const PipelineCache::Pipeline& pipeline);
