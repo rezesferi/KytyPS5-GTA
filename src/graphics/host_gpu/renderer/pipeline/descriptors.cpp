@@ -2116,18 +2116,23 @@ DrawTemplate* RenderExecutor::FindDrawTemplate(uint64_t key,
 		return nullptr;
 	}
 	auto* found = m_draw_templates->Find(key);
-	if (found == nullptr || found->stage_count != stages.size()) {
-		return nullptr;
+	return found != nullptr && DrawTemplateStagesMatch(*found, stages) ? found : nullptr;
+}
+
+bool RenderExecutor::DrawTemplateStagesMatch(const DrawTemplate&                        found,
+                                             std::span<const ShaderStageRuntime* const> stages) {
+	if (found.stage_count != stages.size()) {
+		return false;
 	}
-	for (uint32_t s = 0; s < found->stage_count; s++) {
-		const auto& stage    = found->stages[s];
+	for (uint32_t s = 0; s < found.stage_count; s++) {
+		const auto& stage    = found.stages[s];
 		const auto& snapshot = *stages[s]->resources;
 		if (stage.program != &stages[s]->module->info || stage.image_values != snapshot.images ||
 		    stage.sampler_values != snapshot.samplers) {
-			return nullptr;
+			return false;
 		}
 	}
-	return found;
+	return true;
 }
 
 bool RenderExecutor::DrawTemplateRefused(uint64_t key) const {

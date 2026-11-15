@@ -233,7 +233,8 @@ public:
 	                                             const HW::UserConfig& user_config,
 	                                             const HW::Shader&     shaders,
 	                                             const ShaderIndirectOffsets& indirect_offsets = {},
-	                                             bool indirect_draw = false);
+	                                             bool indirect_draw = false, uint64_t context_id = 0,
+	                                             uint64_t user_config_id = 0);
 	// Resolve thread: the compute program of a DISPATCH_DIRECT with the given registers and
 	// initiator; null when the dispatch resolves it itself. Shares the ring of draw resolutions.
 	[[nodiscard]] ResolvedDraw* ResolveDispatchAhead(const HW::Context& context,
@@ -591,6 +592,12 @@ private:
 	// (0 without one), the templates, and the template steps of ExecutePreparedDraw().
 	uint64_t                           m_draw_resource_key = 0;
 	std::unique_ptr<DrawTemplateTable> m_draw_templates;
+	// Resolve thread: the context and user configuration keys of the last register snapshots a
+	// state key was made for (DrawStateKey()), by snapshot id.
+	uint64_t m_state_key_context_id     = 0;
+	uint64_t m_state_key_context        = 0;
+	uint64_t m_state_key_user_config_id = 0;
+	uint64_t m_state_key_user_config    = 0;
 	// Whether a template may stand for the image and sampler bindings of these stages.
 	[[nodiscard]] static bool DrawTemplateEligible(std::span<const ShaderStageRuntime* const> stages);
 	// The template for `key` when its stages run the same programs with the same T#s and S#s.
@@ -606,6 +613,15 @@ private:
 	[[nodiscard]] bool CheckTemplateImages(PreparedBindings& prepared);
 	// Records the committed image and sampler bindings of the stages as the template for `key`.
 	void StoreDrawTemplate(uint64_t key, std::span<PreparedBindings* const> stages);
+	// Whether the template's stages run the programs of `stages` with the same T#s and S#s.
+	[[nodiscard]] static bool DrawTemplateStagesMatch(const DrawTemplate&                        found,
+	                                                  std::span<const ShaderStageRuntime* const> stages);
+	// State templates (DrawStateTemplatesEnabled()): whether a draw of `found`, whose stages bind
+	// the template's images, acquires its targets as the template recorded (see
+	// DrawTemplate::targets_valid), leaving them as that acquisition would; and recording them.
+	[[nodiscard]] bool TakeTemplateTargets(const DrawTemplate& found);
+	void               StoreTemplateTargets(DrawTemplate& stored, const RenderState& rendering,
+	                                        vk::ImageAspectFlags feedback_aspects);
 	// The image set epoch of the last registration or unregistration of an image over the range,
 	// or a later one (as TextureCache::ImageEpochInRegion(), without its lock): the templates
 	// keep their own copy of the epochs, by page, brought up to date from the texture cache's
@@ -787,6 +803,8 @@ private:
 	                                                                                     nullptr};
 	// Whether the executing draw reused the render targets of the draw before.
 	bool     m_render_targets_reused = false;
+	// The last AcquireRenderTargets() took the targets of the render target memo.
+	bool     m_targets_from_memo     = false;
 	uint64_t m_draw_window           = 0;
 	std::unique_ptr<IndirectThreadPass, void (*)(IndirectThreadPass*)> m_indirect_thread_pass {
 	    nullptr, nullptr};

@@ -2,6 +2,7 @@
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_DRAWTEMPLATES_H_
 
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/renderTarget.h"
 
 #include <array>
 #include <cstdint>
@@ -12,6 +13,13 @@
 namespace Libs::Graphics {
 
 struct ShaderStageRuntime;
+struct ShaderVertexInputInfo;
+
+namespace HW {
+class Context;
+class UserConfig;
+class Shader;
+} // namespace HW
 
 // A stage of a draw template (see DrawTemplate).
 struct DrawTemplateStage {
@@ -45,6 +53,24 @@ struct DrawTemplate {
 	// stored again in that tick.
 	uint64_t                         refused_tick = 0;
 	std::array<DrawTemplateStage, 4> stages;
+
+	// With state keys (KYTY_DRAW_TEMPLATES=2) the key also names every register the draw's
+	// pipeline, targets and bindings derive from (DrawStateKey()) and the target images, so the
+	// template keeps the pipeline (a PipelineCache::Pipeline; null: looked up by the draw).
+	void* pipeline = nullptr;
+	// The render targets as a draw acquired them from the target memo (AcquireRenderTargets()):
+	// the rendering state and feedback aspects it gave, and the attachment layout, access and
+	// version of each target image after its transition. While the draw reuses the memo's
+	// targets, its stages bind the template's images and every target keeps its version, a draw
+	// of the template acquires them the same way: it takes these instead.
+	bool                                                       targets_valid = false;
+	RenderState                                                rendering;
+	vk::ImageAspectFlags                                       feedback_aspects;
+	uint32_t                                                   target_count = 0;
+	std::array<uint32_t, RENDER_COLOR_ATTACHMENTS_MAX + 1>     target_images {};
+	std::array<uint32_t, RENDER_COLOR_ATTACHMENTS_MAX + 1>     target_versions {};
+	std::array<vk::ImageLayout, RENDER_COLOR_ATTACHMENTS_MAX + 1>  target_layouts {};
+	std::array<vk::AccessFlags2, RENDER_COLOR_ATTACHMENTS_MAX + 1> target_access {};
 };
 
 // The templates of the execution thread, by key: an open-addressed table that drops everything
@@ -80,8 +106,10 @@ public:
 				if (slot == nullptr) {
 					slot = std::make_unique<DrawTemplate>();
 				}
-				slot->key         = key;
-				slot->stage_count = 0;
+				slot->key           = key;
+				slot->stage_count   = 0;
+				slot->pipeline      = nullptr;
+				slot->targets_valid = false;
 				m_count++;
 				return *slot;
 			}
@@ -117,8 +145,26 @@ private:
 // tables of its stages. 0 when there are no stages.
 [[nodiscard]] uint64_t DrawResourceKey(std::span<const ShaderStageRuntime* const> stages);
 
-// KYTY_DRAW_TEMPLATES=1 turns draw templates on.
+// The context registers but those only dynamic state reads (viewports and scissors, blend color,
+// depth bounds, depth bias values, stencil masks and references, user clip planes), hashed: draws
+// that differ only in those have the same pipeline, targets and bindings.
+[[nodiscard]] uint64_t DrawContextKey(const HW::Context& context);
+
+// The user configuration registers but the index offset and object id (per-draw values the draw
+// passes to its shaders), hashed.
+[[nodiscard]] uint64_t DrawUserConfigKey(const HW::UserConfig& user_config);
+
+// A draw's state key: its resource key, the context and user configuration keys (see
+// DrawContextKey() and DrawUserConfigKey()), its shader stage registers but the user data
+// addresses and its vertex input layout (strides, step rates and attribute offsets in their
+// buffers).
+[[nodiscard]] uint64_t DrawStateKey(uint64_t resource_key, uint64_t context_key, uint64_t user_config_key,
+                                    const HW::Shader& shaders, const ShaderVertexInputInfo& vertex_input);
+
+// KYTY_DRAW_TEMPLATES=1 turns draw templates on; =2 also keys them by the draw's registers and
+// takes the pipeline and the render targets from them.
 [[nodiscard]] bool DrawTemplatesEnabled();
+[[nodiscard]] bool DrawStateTemplatesEnabled();
 
 } // namespace Libs::Graphics
 
