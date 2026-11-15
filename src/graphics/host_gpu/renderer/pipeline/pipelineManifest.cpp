@@ -2218,16 +2218,16 @@ void ForEachUnrealShader(std::span<const uint8_t> archive, Found&& found) {
 // has shaders: `read(offset, size, out)` reads the package, of `size` bytes. Calls `archive` with
 // each shader archive (.ushaderbytecode) stored as it is, and `assets` with each asset (.uexp,
 // .uasset, .umap) and each .bin (the global shaders) compressed with zlib, inflated, or stored as it
-// is (assets up to 512 KB: the materials, which keep their shaders inline, but not the textures and
-// meshes). Its shaders are found compressed by FindCompressedShaders(), but not inside the zlib
-// streams. Returns whether the index was read.
+// is (assets up to 1 MB, the materials, and maps whole, with the materials of their level: these
+// keep their shaders inline, the textures and meshes do not). Its shaders are found compressed by
+// FindCompressedShaders(), but not inside the zlib streams. Returns whether the index was read.
 template <typename Read, typename Archive, typename Assets>
 bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& assets) {
 	// The footer: (from version 7, encryption key) whether the index is encrypted (from version
 	// 4), the magic, the version, the index's offset and size, its hash and (from version 8) the
 	// names of the compression methods.
 	constexpr uint32_t   Magic    = 0x5A6F12E1u;
-	constexpr uint64_t   MaxAsset = 512u << 10u;
+	constexpr uint64_t   MaxAsset = 1u << 20u;
 	std::vector<uint8_t> data;
 	const auto           tail = std::min<uint64_t>(size, 1024);
 	if (!read(size - tail, tail, data)) {
@@ -2268,13 +2268,14 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 		std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 		const bool is_archive = name.ends_with(".ushaderbytecode");
 		const bool is_global  = name.ends_with(".bin");
-		const bool is_asset   = name.ends_with(".uexp") || name.ends_with(".uasset") || name.ends_with(".umap");
+		const bool is_map     = name.ends_with(".umap");
+		const bool is_asset   = is_map || name.ends_with(".uexp") || name.ends_with(".uasset");
 		// The data follows the entry's header: offset, sizes, method, hash, the blocks (start
 		// and end, from the header from version 5, from the package's start before) when
 		// compressed, flags and block size.
 		const uint64_t header = 8 + 8 + 8 + 4 + 20 + (method != 0 ? 4 + 16 * blocks : 0) + 1 + 4;
 		const bool     stored_archive = is_archive && method == 0;
-		const bool     readable_asset = (is_global || (is_asset && (method != 0 || length <= MaxAsset))) &&
+		const bool     readable_asset = (is_global || (is_asset && (method != 0 || is_map || length <= MaxAsset))) &&
 		                            (method == 0 || (method < zlib.size() && zlib[method]));
 		if ((!stored_archive && !readable_asset) || offset > size || stored > size - offset ||
 		    header > size - offset - stored || length > (256u << 20u) || !read(offset, header + stored, entry_data)) {
