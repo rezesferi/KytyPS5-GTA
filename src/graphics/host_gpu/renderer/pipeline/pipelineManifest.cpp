@@ -17,6 +17,7 @@
 #include "loader/systemContent.h"
 
 #include <SDL3/SDL.h>
+#include <stb_image.h>
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -2082,6 +2083,61 @@ bool Lz4Decompress(std::span<const uint8_t> src, std::span<uint8_t> dst) {
 	return d == dst.size();
 }
 
+// Shaders that Unreal Engine keeps in its packages (FShaderMapResourceCode), each one an array of
+// its code compressed with LZ4 (the size, then the bytes), then its size and its stage. The
+// footer's magic survives the compression in the literals near the end of the code: for every
+// magic in `data` that is not a footer in place, the array whose bytes end a little past the footer
+// (44 to 112 bytes after the magic, as found in the packages of GTA III), followed by a plausible size
+// and stage, is decompressed into `shader` and `found` called with it.
+template <typename Found>
+void FindCompressedShaders(std::span<const uint8_t> data, std::vector<uint8_t>& shader, Found&& found) {
+	constexpr std::string_view Magic      = "barefoot";
+	constexpr size_t           FooterSize = 0x30;
+	constexpr uint32_t         MaxSize    = 4u << 20u;
+	constexpr uint64_t         MaxStored  = 256u << 10u;
+	const std::string_view     text(reinterpret_cast<const char*>(data.data()), data.size());
+	const auto                 word = [&](uint64_t at) {
+		uint32_t value = 0;
+		std::memcpy(&value, data.data() + at, sizeof(value));
+		return value;
+	};
+	uint64_t done = 0; // Where the last array found ends.
+	for (size_t at = text.find(Magic); at != std::string_view::npos; at = text.find(Magic, at + 1)) {
+		if (at < done) {
+			continue;
+		}
+		if (data.size() - at >= FooterSize) {
+			const auto program = Common::AlignUp(uint64_t {word(at + 20)}, 16) + word(at + 24);
+			const auto before  = program + Common::AlignUp(uint64_t {word(at + 28)}, 16);
+			if (word(at + 16) == 1 && word(at + 20) != 0 && program % 4 == 0 && before <= at) {
+				continue; // A footer in place.
+			}
+		}
+		for (uint64_t end = at + FooterSize - 4; end <= at + FooterSize + 64 && end + 5 <= data.size(); end++) {
+			const auto size = word(end);
+			if (data[end + 4] >= 8 || size < 64 || size > MaxSize) {
+				continue;
+			}
+			// The array's size, `stored` with stored <= size <= 16 * stored, just before its bytes.
+			const auto most = std::min({uint64_t {size}, end - 4, MaxStored});
+			for (uint64_t stored = std::max<uint64_t>(size / 16, end - at); stored <= most; stored++) {
+				if (word(end - 4 - stored) != stored) {
+					continue;
+				}
+				shader.resize(size);
+				if (Lz4Decompress(data.subspan(end - stored, stored), shader)) {
+					found(std::span<const uint8_t>(shader));
+					done = end;
+					break;
+				}
+			}
+			if (done == end) {
+				break;
+			}
+		}
+	}
+}
+
 // Little-endian values and Unreal Engine strings from a span; `ok` turns false past its end.
 struct SpanReader {
 	std::span<const uint8_t> data;
@@ -2157,11 +2213,13 @@ void ForEachUnrealShader(std::span<const uint8_t> archive, Found&& found) {
 	}
 }
 
-// The shader archives that an Unreal Engine package (.pak, versions 10 and 11, index not
-// encrypted) holds as they are: `read(offset, size, out)` reads the package, of `size` bytes;
-// calls `found` with each archive.
-template <typename Read, typename Found>
-void ForEachUnrealArchive(uint64_t size, Read&& read, Found&& found) {
+// What an Unreal Engine package (.pak, versions 10 and 11, index not encrypted) holds that has
+// shaders: `read(offset, size, out)` reads the package, of `size` bytes. Calls `archive` with each
+// shader archive (.ushaderbytecode) stored as it is, and `assets` with each asset (.uexp, .uasset,
+// .umap, .bin) stored as it is or compressed with zlib, inflated (its shaders are found compressed
+// by FindCompressedShaders(), but not inside the zlib streams).
+template <typename Read, typename Archive, typename Assets>
+void ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& assets) {
 	// The footer: encryption key, whether the index is encrypted (17 bytes), the magic, the
 	// version, the index's offset and size, its hash, and the names of the compression methods.
 	constexpr uint32_t   Magic = 0x5A6F12E1u;
@@ -2180,6 +2238,15 @@ void ForEachUnrealArchive(uint64_t size, Read&& read, Found&& found) {
 	const auto version      = footer.Get<uint32_t>();
 	const auto index_offset = footer.Get<uint64_t>();
 	const auto index_size   = footer.Get<uint64_t>();
+	footer.Skip(20);
+	// The compression methods, by index from 1.
+	std::array<bool, 6> zlib {};
+	for (size_t method = 1; method < zlib.size() && footer.Skip(0) && footer.data.size() - footer.at >= 32;
+	     method++) {
+		const auto* name = reinterpret_cast<const char*>(data.data() + footer.at);
+		zlib[method]     = std::string_view(name, strnlen(name, 32)) == "Zlib";
+		footer.Skip(32);
+	}
 	if (magic == 0 || data[magic - 1] != 0 || (version != 10 && version != 11) || index_offset > size ||
 	    index_size > size - index_offset || index_size > (256u << 20u) || !read(index_offset, index_size, data)) {
 		return;
@@ -2206,38 +2273,73 @@ void ForEachUnrealArchive(uint64_t size, Read&& read, Found&& found) {
 		return;
 	}
 	const auto           encoded = std::span<const uint8_t>(data).subspan(encoded_at, encoded_size);
-	std::vector<uint8_t> archive;
+	std::vector<uint8_t> entry_data;
+	std::vector<uint8_t> inflated;
 	SpanReader           names {directory};
 	const auto           folders = names.Get<uint32_t>();
 	for (uint32_t folder = 0; folder < folders && names.ok; folder++) {
 		names.String();
 		const auto files = names.Get<uint32_t>();
 		for (uint32_t file = 0; file < files && names.ok; file++) {
-			constexpr std::string_view Suffix = ".ushaderbytecode";
-			auto                       name   = names.String();
-			const auto                 entry  = names.Get<int32_t>();
+			auto       name  = names.String();
+			const auto entry = names.Get<int32_t>();
 			std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			if (entry < 0 || !name.ends_with(Suffix)) {
+			const bool is_archive = name.ends_with(".ushaderbytecode");
+			const bool is_asset   = name.ends_with(".uexp") || name.ends_with(".uasset") || name.ends_with(".umap") ||
+			                      name.ends_with(".bin");
+			if (entry < 0 || (!is_archive && !is_asset)) {
 				continue;
 			}
-			// An encoded entry: flags (compression method, encryption, and which of the
-			// offset and sizes take 32 bits), the offset of the entry's header and the size.
+			// An encoded entry: flags (compression method, encryption, block count, and which
+			// of the offset and sizes take 32 bits), the offset of the entry's header, the size
+			// and, compressed, the stored size.
 			SpanReader     reader {encoded, static_cast<size_t>(entry)};
 			const auto     flags  = reader.Get<uint32_t>();
+			const auto     method = (flags >> 23u) & 0x3fu;
+			const auto     blocks = (flags >> 6u) & 0xffffu;
 			const uint64_t offset = (flags & (1u << 31u)) != 0 ? reader.Get<uint32_t>() : reader.Get<uint64_t>();
 			const uint64_t length = (flags & (1u << 30u)) != 0 ? reader.Get<uint32_t>() : reader.Get<uint64_t>();
-			// Stored as it is, the data follows the header: offset, sizes, method, hash, flags
-			// and block size.
-			constexpr uint64_t Header = 8 + 8 + 8 + 4 + 20 + 1 + 4;
-			if (!reader.ok || ((flags >> 22u) & 0x7fu) != 0 || offset > size || length > size - offset ||
-			    Header > size - offset - length || !read(offset, Header + length, archive)) {
+			uint64_t       stored = length;
+			if (method != 0) {
+				stored = (flags & (1u << 29u)) != 0 ? reader.Get<uint32_t>() : reader.Get<uint64_t>();
+			}
+			// The data follows the entry's header: offset, sizes, method, hash, the blocks
+			// (start and end from the header) when compressed, flags and block size.
+			const uint64_t header = 8 + 8 + 8 + 4 + 20 + (method != 0 ? 4 + 16 * uint64_t {blocks} : 0) + 1 + 4;
+			const bool     stored_archive = is_archive && method == 0;
+			const bool     readable_asset = is_asset && (method == 0 || (method < zlib.size() && zlib[method]));
+			if (!reader.ok || (!stored_archive && !readable_asset) || (flags & (1u << 22u)) != 0 || offset > size ||
+			    stored > size - offset || header > size - offset - stored || length > (256u << 20u) ||
+			    !read(offset, header + stored, entry_data)) {
 				continue;
 			}
-			uint64_t stored = 0;
-			std::memcpy(&stored, archive.data() + 8, sizeof(stored));
-			if (stored == length) {
-				found(std::span<const uint8_t>(archive).subspan(Header));
+			SpanReader copy {entry_data, 8};
+			if (copy.Get<uint64_t>() != stored || copy.Get<uint64_t>() != length) {
+				continue;
 			}
+			if (method == 0) {
+				const auto stored_data = std::span<const uint8_t>(entry_data).subspan(header);
+				is_archive ? archive(stored_data) : assets(stored_data);
+				continue;
+			}
+			copy.Skip(4 + 20 + 4);
+			inflated.resize(length);
+			uint64_t filled = 0;
+			for (uint32_t block = 0; block < blocks && copy.ok; block++) {
+				const auto start = copy.Get<uint64_t>();
+				const auto end   = copy.Get<uint64_t>();
+				if (start < header || end < start || end > entry_data.size() || end - start > INT32_MAX) {
+					break;
+				}
+				const auto out = stbi_zlib_decode_buffer(
+				    reinterpret_cast<char*>(inflated.data() + filled), static_cast<int>(length - filled),
+				    reinterpret_cast<const char*>(entry_data.data() + start), static_cast<int>(end - start));
+				if (out <= 0) {
+					break;
+				}
+				filled += static_cast<uint64_t>(out);
+			}
+			assets(std::span<const uint8_t>(inflated).first(filled));
 		}
 	}
 }
@@ -2247,10 +2349,10 @@ void ForEachUnrealArchive(uint64_t size, Read&& read, Found&& found) {
 // The code of the listed shaders that neither the store nor the guest has given yet, from the
 // game's files: every file is searched for shader binaries, whatever its format (a game keeps
 // them in packages of its own, mostly as they are; those inside compressed packages are not
-// found, and wait until the guest maps them, but for the shader archives of Unreal Engine, each
-// shader compressed with LZ4, which are read from the packages that hold them as they are, and zstd
-// frames, which are decompressed where they are found). First, a kind of file (by extension) is left
-// out
+// found, and wait until the guest maps them, but for the shaders of Unreal Engine, each one
+// compressed with LZ4 in an archive or an asset, which are read from the packages that hold them as
+// they are or compressed with zlib, and zstd frames, which are decompressed where they are found).
+// First, a kind of file (by extension) is left out
 // after a sample in a row without shaders, and a file after as many bytes without one, so that a
 // game's textures, audio and video, and what follows the shaders in a large package, are not read
 // whole. Then, while listed code is still missing, what that left out is probed with a small
@@ -2443,7 +2545,10 @@ bool PipelineCache::ScanGameFiles(const std::stop_token&                        
 		};
 		std::vector<uint8_t> archive;
 		if (extension == ".pak") {
-			ForEachUnrealArchive(file.Size(), read, search_archive);
+			ForEachUnrealEntry(file.Size(), read, search_archive, [&](std::span<const uint8_t> asset) {
+				search(asset);
+				FindCompressedShaders(asset, archive, [&](std::span<const uint8_t> shader) { search(shader); });
+			});
 		} else if (read(0, file.Size(), archive)) {
 			search_archive(archive);
 		}
