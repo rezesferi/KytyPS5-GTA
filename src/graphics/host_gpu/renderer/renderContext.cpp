@@ -700,10 +700,15 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			}
 		}
 	}
+	const auto reach_layout = ReachLayout();
 	lock.unlock();
 	m_buffer_cache.SynchronizeBuffersInSpans(m_dma_spans);
-	// The buffers that the V#s of the buffer tables describe.
+	// The buffers that the V#s of the buffer tables describe, once a BDA generation.
 	for (auto* table: m_dma_sets) {
+		if (table->synced_in == reach_layout) {
+			continue;
+		}
+		table->synced_in = reach_layout;
 		m_buffer_cache.SynchronizeBuffersInSet(table->ranges, table->regions);
 	}
 	return true;
@@ -967,17 +972,23 @@ bool RenderContext::AddBufferTable(const ShaderBufferResource& table) {
 	const auto* memory  = reinterpret_cast<const uint8_t*>(address);
 	// The table changes when the game streams geometry in or out: its V#s are decoded again then.
 	// While its pages stay clean and none was uploaded, the guest's CPU did not write it since it
-	// was last compared with the copy.
-	const auto uploads = m_buffer_cache.WatchUploads(address, size);
-	const bool dirty   = m_buffer_cache.IsRegionCpuModified(address, size);
-	const bool same    = uploads != 0 && entries.written_at == uploads && !dirty && entries.copy.size() == size;
-	entries.written_at = dirty ? 0 : uploads;
+	// was last compared with the copy. Within the BDA generation of the last comparison, what the
+	// CPU writes waits for the next one (the operations of GTA V's Fidelity mode that trace rays
+	// take the same table several times in one).
+	const auto layout   = ReachLayout();
+	const bool compared = entries.compared_in == layout && entries.copy.size() == size;
+	const auto uploads  = compared ? entries.written_at : m_buffer_cache.WatchUploads(address, size);
+	const bool dirty    = !compared && m_buffer_cache.IsRegionCpuModified(address, size);
+	const bool same     = compared || (uploads != 0 && entries.written_at == uploads && !dirty && entries.copy.size() == size);
+	entries.written_at  = dirty ? 0 : uploads;
+	entries.compared_in = layout;
 	if (same) {
 		// (Nothing to decode.)
 	} else if (entries.copy.size() != size || std::memcmp(entries.copy.data(), memory, size) != 0) {
 		entries.copy.assign(memory, memory + size);
 		entries.ranges.Clear();
-		entries.regions = {};
+		entries.regions   = {};
+		entries.synced_in = {};
 		for (uint64_t offset = 0; offset < size; offset += EntryBytes) {
 			ShaderBufferResource buffer;
 			std::memcpy(buffer.fields, entries.copy.data() + offset, EntryBytes);
