@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/meshDrawSplit.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -65,6 +66,7 @@
 #include <utility>
 #include <string_view>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -479,6 +481,8 @@ struct RenderExecutor::ResolvedDraw {
 	// A dispatch resolved ahead: its module and stage input (pointing into `programs`).
 	ShaderComputeInputInfo compute;
 	const ShaderModule*    compute_module = nullptr;
+	// See DrawResourceKey() (0 without draw templates).
+	uint64_t               resource_key = 0;
 	std::atomic_bool       busy {false};
 };
 
@@ -745,6 +749,9 @@ DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool&
 	                   resolved->storage.state.indirect_offsets == indirect_offsets &&
 	                   resolved->storage.state.indirect_draw == indirect_draw &&
 	                   resolved->programs.Revalidate();
+	// The key names the descriptors the resolution read: not those it refreshed since.
+	m_draw_resource_key =
+	    shaders_resolved && !resolved->programs.refreshed_words ? resolved->resource_key : 0;
 	if (shaders_resolved) {
 		return resolved->storage.state;
 	}
@@ -1292,6 +1299,21 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveDrawAhead(
 	    draw.programs.reads.Failed() || state.vertex_info[0].stage.module == nullptr) {
 		return nullptr;
 	}
+	draw.resource_key = 0;
+	if (DrawTemplatesEnabled()) {
+		std::array<const ShaderStageRuntime*, 4> stages {};
+		uint32_t                                 stage_count = 0;
+		for (const auto& stage: state.VertexStages()) {
+			stages[stage_count++] = &stage.stage;
+		}
+		if (state.ps_active) {
+			stages[stage_count++] = &state.ps_input_info.stage;
+		}
+		if (std::ranges::all_of(std::span {stages.data(), stage_count},
+		                        [](const ShaderStageRuntime* stage) { return static_cast<bool>(*stage); })) {
+			draw.resource_key = DrawResourceKey({stages.data(), stage_count});
+		}
+	}
 	// Published to the execution thread with the operation that carries it.
 	draw.busy.store(true, std::memory_order_relaxed);
 	return &draw;
@@ -1674,6 +1696,20 @@ static bool DrawOnlyChangesPicture(RenderContext& context, const DrawRenderState
 	return !static_cast<bool>(targets.depth.image_id) || targets.depth.desc.info.IsTiled();
 }
 
+// A draw's template: its resolved resources (DrawResourceKey()), pipeline and target images.
+static uint64_t DrawTemplateKey(uint64_t resource_key, const void* pipeline, const DrawTargets& targets) {
+	std::array<uint64_t, 2 + RENDER_COLOR_ATTACHMENTS_MAX + 1> words {};
+	size_t                                                     count = 0;
+	words[count++] = resource_key;
+	words[count++] = reinterpret_cast<uint64_t>(pipeline);
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		words[count++] = targets.colors[i].image_id.index;
+	}
+	words[count++] = targets.depth.image_id ? targets.depth.image_id.index + 1u : 0u;
+	const auto key = XXH3_64bits(words.data(), count * sizeof(uint64_t));
+	return key != 0 ? key : 1;
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1743,16 +1779,50 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto&                            bindings = m_graphics_bindings;
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
+	// Draw templates: the image and sampler bindings of a draw that repeats an earlier one.
+	std::array<const ShaderStageRuntime*, 4> stage_runtimes {};
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
-		PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
+		stage_runtimes[i] = &state.vertex_info[i].stage;
+	}
+	const uint32_t runtime_count =
+	    static_cast<uint32_t>(vertex_stages.size()) + (state.ps_active ? 1u : 0u);
+	if (state.ps_active) {
+		stage_runtimes[runtime_count - 1] = &state.ps_input_info.stage;
+	}
+	const auto    runtimes      = std::span {stage_runtimes.data(), runtime_count};
+	uint64_t      template_key  = 0;
+	DrawTemplate* draw_template = nullptr;
+	if (m_draw_resource_key != 0 && !pipeline.uses_image_heap && DrawTemplateEligible(runtimes)) {
+		template_key  = DrawTemplateKey(m_draw_resource_key, pipeline_ptr, *m_draw_targets);
+		draw_template = FindDrawTemplate(template_key, runtimes);
+	}
+	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
+		if (draw_template != nullptr) {
+			PrepareBindingsFromTemplate(state.vertex_info[i].stage, draw_template->stages[i],
+			                            bindings.vertex[i]);
+		} else {
+			PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
+		}
 		descriptor_stages[stage_count++] = &bindings.vertex[i];
 	}
 	if (state.ps_active) {
-		PrepareBindings(state.ps_input_info.stage, bindings.pixel);
+		if (draw_template != nullptr) {
+			PrepareBindingsFromTemplate(state.ps_input_info.stage, draw_template->stages[stage_count],
+			                            bindings.pixel);
+		} else {
+			PrepareBindings(state.ps_input_info.stage, bindings.pixel);
+		}
 		descriptor_stages[stage_count++] = &bindings.pixel;
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, std::span {m_draw_targets->colors, m_draw_targets->color_count});
+	// The template is stored, or stored again, with the bindings as committed.
+	const bool store_template =
+	    template_key != 0 &&
+	    (draw_template != nullptr
+	         ? std::ranges::any_of(stages,
+	                               [](const PreparedBindings* stage) { return stage->template_stage == nullptr; })
+	         : !DrawTemplateRefused(template_key));
 	PreparedVertexBuffers vertex_bindings;
 	PreparedIndexBuffer   index_binding;
 	vk::DeviceAddress     mesh_indices = 0;
@@ -1809,6 +1879,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+	if (store_template) {
+		StoreDrawTemplate(template_key, stages);
+	}
 	if (!mesh_active) {
 		CommitIndexBuffer(vk_buffer, index_binding);
 	}

@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -585,6 +586,35 @@ private:
 	bool m_clear_texture_descs = false;
 	// Advances when m_texture_descs is cleared (bindings keep pointers into it).
 	uint64_t m_texture_descs_generation = 1;
+
+	// Draw templates (see DrawTemplate): the resource key of the executing draw's resolution
+	// (0 without one), the templates, and the template steps of ExecutePreparedDraw().
+	uint64_t                           m_draw_resource_key = 0;
+	std::unique_ptr<DrawTemplateTable> m_draw_templates;
+	// Whether a template may stand for the image and sampler bindings of these stages.
+	[[nodiscard]] static bool DrawTemplateEligible(std::span<const ShaderStageRuntime* const> stages);
+	// The template for `key` when its stages run the same programs with the same T#s and S#s.
+	[[nodiscard]] DrawTemplate* FindDrawTemplate(uint64_t key,
+	                                             std::span<const ShaderStageRuntime* const> stages);
+	// Whether a draw failed to store the template for `key` in this tick.
+	[[nodiscard]] bool DrawTemplateRefused(uint64_t key) const;
+	// PrepareBindings() of a stage whose image and sampler bindings come from a template.
+	void PrepareBindingsFromTemplate(const ShaderStageRuntime& runtime,
+	                                 const DrawTemplateStage& stage, PreparedBindings& prepared);
+	// Whether the images a stage took from its template still hold; those that do not are looked
+	// up again (and are then acquired by RebindImages()).
+	[[nodiscard]] bool CheckTemplateImages(PreparedBindings& prepared);
+	// Records the committed image and sampler bindings of the stages as the template for `key`.
+	void StoreDrawTemplate(uint64_t key, std::span<PreparedBindings* const> stages);
+	// The image set epoch of the last registration or unregistration of an image over the range,
+	// or a later one (as TextureCache::ImageEpochInRegion(), without its lock): the templates
+	// keep their own copy of the epochs, by page, brought up to date from the texture cache's
+	// history of changes once per draw that finds the set changed.
+	[[nodiscard]] uint64_t TemplateRangeEpoch(uint64_t address, uint64_t size);
+	static constexpr uint32_t TemplatePageBuckets = 1u << 16u;
+	std::vector<uint64_t>     m_template_page_epochs;
+	uint64_t                  m_template_pages_epoch = 0;
+	uint64_t                  m_template_pages_floor = 0;
 
 	// The host sampler for a sampler binding; see NativeSampler().
 	[[nodiscard]] vk::Sampler NativeSampler(const ShaderRecompiler::IR::CompiledShaderInfo& program,

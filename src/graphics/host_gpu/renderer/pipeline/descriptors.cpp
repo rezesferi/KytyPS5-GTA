@@ -1222,12 +1222,9 @@ static bool TableViewCurrent(const TextureCache& texture_cache, const Image& ima
 	       (!image.is_depth_copy || texture_cache.DepthCopyCurrent(image));
 }
 
-static bool TableImageReady(const Image& image, const TextureBinding& texture) {
-	if (image.binding.is_bound || image.binding.is_target || image.binding.force_general ||
-	    texture.desc.type == TextureCache::BindingType::Storage) {
-		return false;
-	}
-	// As the transit of a sampled element (see CommitBindings()) and Image::GetBarriers().
+// The sampled texture's subresources are in the layout and access its transit would leave them
+// in (see CommitBindings() and Image::GetBarriers()): the transit would change nothing.
+static bool ImageReadReady(const Image& image, const TextureBinding& texture) {
 	const auto layout = image.info.data.Empty() ? vk::ImageLayout::eGeneral
 	                    : image.info.IsDepth()  ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
 	                                            : vk::ImageLayout::eShaderReadOnlyOptimal;
@@ -1268,6 +1265,11 @@ static bool TableImageReady(const Image& image, const TextureBinding& texture) {
 		}
 	}
 	return true;
+}
+
+static bool TableImageReady(const Image& image, const TextureBinding& texture) {
+	return !image.binding.is_bound && !image.binding.is_target && !image.binding.force_general &&
+	       texture.desc.type != TextureCache::BindingType::Storage && ImageReadReady(image, texture);
 }
 
 void RenderExecutor::MarkTableElement(TableBindingState& state, uint32_t element) {
@@ -1939,6 +1941,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.flattened_srt = {};
 	prepared.shader_data_buffer = {};
 	prepared.shared_memory = {};
+	prepared.template_stage  = nullptr;
+	prepared.template_images = 0;
 	prepared.images.resize(program.info.images.size());
 	prepared.shader_data.clear();
 	const bool same_program = prepared.last_program == &program &&
@@ -2082,6 +2086,247 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.shader_data.resize(program.bindings.ShaderDataDwords());
 	if (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::Gds)] != 0) {
 		prepared.gds.buffer = m_context.GetBufferCache().GetGdsBuffer()->Handle();
+	}
+}
+
+bool RenderExecutor::DrawTemplateEligible(std::span<const ShaderStageRuntime* const> stages) {
+	if (stages.size() > std::tuple_size_v<decltype(DrawTemplate::stages)>) {
+		return false;
+	}
+	for (const auto* stage: stages) {
+		const auto& program = stage->module->info;
+		if (program.info.uses_image_heap || program.info.images.size() > 64u) {
+			return false;
+		}
+		// Bindless tables, the image heap, storage images and views by mip are bound their own
+		// way, draw by draw.
+		for (const auto& image: program.info.images) {
+			if (image.heap || image.table_capacity != 0u || image.written ||
+			    image.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+DrawTemplate* RenderExecutor::FindDrawTemplate(uint64_t key,
+                                               std::span<const ShaderStageRuntime* const> stages) {
+	if (m_draw_templates == nullptr) {
+		return nullptr;
+	}
+	auto* found = m_draw_templates->Find(key);
+	if (found == nullptr || found->stage_count != stages.size()) {
+		return nullptr;
+	}
+	for (uint32_t s = 0; s < found->stage_count; s++) {
+		const auto& stage    = found->stages[s];
+		const auto& snapshot = *stages[s]->resources;
+		if (stage.program != &stages[s]->module->info || stage.image_values != snapshot.images ||
+		    stage.sampler_values != snapshot.samplers) {
+			return nullptr;
+		}
+	}
+	return found;
+}
+
+bool RenderExecutor::DrawTemplateRefused(uint64_t key) const {
+	const auto* found = m_draw_templates != nullptr ? m_draw_templates->Find(key) : nullptr;
+	return found != nullptr && found->stage_count == 0 &&
+	       found->refused_tick == m_context.GetTextureCache().m_gc_tick;
+}
+
+void RenderExecutor::PrepareBindingsFromTemplate(const ShaderStageRuntime& runtime,
+                                                 const DrawTemplateStage&  stage,
+                                                 PreparedBindings&         prepared) {
+	const auto& program  = runtime.module->info;
+	const auto& snapshot = *runtime.resources;
+	prepared.runtime            = &runtime;
+	prepared.gds                = {nullptr, 0, VK_WHOLE_SIZE};
+	prepared.flattened_srt      = {};
+	prepared.shader_data_buffer = {};
+	prepared.shared_memory      = {};
+	// The images are checked against their versions once the buffers are found (see
+	// CheckTemplateImages()); until then they are what the template committed.
+	prepared.template_stage  = &stage;
+	prepared.template_images = 0;
+	prepared.images.resize(stage.images.size());
+	for (size_t i = 0; i < stage.images.size(); i++) {
+		const auto& source  = stage.images[i];
+		auto&       binding = prepared.images[i];
+		binding.image_id    = source.image_id;
+		binding.image_view  = source.image_view;
+		binding.layout      = source.layout;
+		if (!binding.mip_views.empty()) {
+			binding.mip_views.clear();
+		}
+		binding.lookup = nullptr;
+		binding.reused = true;
+		if (source.image_id) {
+			prepared.template_images |= uint64_t {1} << i;
+			binding.desc.type = source.desc.type;
+		} else {
+			binding.desc = source.desc;
+		}
+	}
+	prepared.table_images.clear();
+	prepared.table_views.clear();
+	prepared.table_sources.clear();
+	prepared.table_roots.clear();
+	prepared.table_versions.clear();
+	prepared.table_slots.clear();
+	prepared.table_state   = nullptr;
+	prepared.tables_reused = false;
+	prepared.table_visits.clear();
+	prepared.table_moved_slots.clear();
+	prepared.samplers.assign(stage.samplers.begin(), stage.samplers.end());
+	// The next draw of the stage without a template looks its T#s up again.
+	prepared.last_program = nullptr;
+	prepared.shader_data.clear();
+	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
+	for (const auto reg: program.info.user_data_registers) {
+		prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);
+	}
+	prepared.shader_data.resize(program.bindings.ShaderDataDwords());
+	if (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::Gds)] != 0) {
+		prepared.gds.buffer = m_context.GetBufferCache().GetGdsBuffer()->Handle();
+	}
+}
+
+uint64_t RenderExecutor::TemplateRangeEpoch(uint64_t address, uint64_t size) {
+	auto&      texture_cache = m_context.GetTextureCache();
+	const auto set_epoch     = texture_cache.ImageSetEpoch();
+	if (set_epoch != m_template_pages_epoch) {
+		if (m_template_page_epochs.empty()) {
+			m_template_page_epochs.assign(TemplatePageBuckets, 0);
+		}
+		// Pages that share a bucket share the latest epoch of either.
+		auto       change = m_template_pages_epoch;
+		const bool known  = texture_cache.ForEachImageSetChangeSince(
+            m_template_pages_epoch, [&](uint64_t change_address, uint64_t change_size) {
+                change++;
+                if (change_size == 0) {
+                    return;
+                }
+                const auto last = (change_address + change_size - 1) >> TextureCache::ImagePageBits;
+                for (auto page = change_address >> TextureCache::ImagePageBits; page <= last; page++) {
+                    m_template_page_epochs[page & (TemplatePageBuckets - 1)] = change;
+                }
+            });
+		if (known) {
+			m_template_pages_epoch = change;
+		} else {
+			// The history no longer reaches back: every range may have changed.
+			m_template_pages_epoch = set_epoch;
+			m_template_pages_floor = set_epoch;
+		}
+	}
+	uint64_t   epoch = m_template_pages_floor;
+	const auto last  = (address + std::max<uint64_t>(size, 1) - 1) >> TextureCache::ImagePageBits;
+	for (auto page = address >> TextureCache::ImagePageBits; page <= last; page++) {
+		epoch = std::max(epoch, m_template_page_epochs[page & (TemplatePageBuckets - 1)]);
+	}
+	return epoch;
+}
+
+bool RenderExecutor::CheckTemplateImages(PreparedBindings& prepared) {
+	auto&      stage         = *const_cast<DrawTemplateStage*>(prepared.template_stage);
+	auto&      texture_cache = m_context.GetTextureCache();
+	const auto set_epoch     = texture_cache.ImageSetEpoch();
+	const auto tick          = texture_cache.m_gc_tick;
+	const bool touch         = stage.touched_tick != tick;
+	const bool set_moved     = stage.image_set_epoch != set_epoch;
+	bool       changed       = false;
+	for (auto mask = prepared.template_images; mask != 0; mask &= mask - 1) {
+		const auto  i      = static_cast<uint32_t>(std::countr_zero(mask));
+		const auto& source = stage.images[i];
+		// The version moves with anything a binding of the image depends on: its identity,
+		// registration, contents, tracking and layout (see Image::StateChanged()).
+		bool current = texture_cache.ImageVersion(source.image_id) == stage.image_versions[i];
+		if (current && set_moved) {
+			const auto& range = source.desc.info.data;
+			current           = TemplateRangeEpoch(range.address, range.size) <= stage.image_set_epoch;
+		}
+		if (!current) {
+			// Looked up and acquired again (see RebindImages()), and transited.
+			const auto& program  = prepared.runtime->module->info;
+			const auto& snapshot = *prepared.runtime->resources;
+			const Common::HackNotice::ScopedShader shader_scope(program.shader_hash);
+			prepared.template_images &= ~(uint64_t {1} << i);
+			prepared.images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
+			BindImage(prepared.images[i].image_id, false);
+			changed = true;
+			continue;
+		}
+		if (touch) {
+			// As the lookup would, once per tick: the image stays in use.
+			auto& image              = texture_cache.GetImage(source.image_id);
+			image.tick_accessed_last = tick;
+			texture_cache.TouchImage(image);
+		}
+	}
+	if (changed) {
+		return false;
+	}
+	stage.image_set_epoch = set_epoch;
+	stage.touched_tick    = tick;
+	return true;
+}
+
+void RenderExecutor::StoreDrawTemplate(uint64_t key, std::span<PreparedBindings* const> stages) {
+	if (stages.size() > std::tuple_size_v<decltype(DrawTemplate::stages)>) {
+		return;
+	}
+	if (m_draw_templates == nullptr) {
+		m_draw_templates = std::make_unique<DrawTemplateTable>();
+	}
+	auto& texture_cache = m_context.GetTextureCache();
+	auto& stored        = m_draw_templates->Insert(key);
+	stored.stage_count  = 0;
+	stored.refused_tick = 0;
+	for (const auto* prepared: stages) {
+		const auto& snapshot  = *prepared->runtime->resources;
+		auto&       stage     = stored.stages[stored.stage_count++];
+		stage.program         = &prepared->runtime->module->info;
+		stage.image_values    = snapshot.images;
+		stage.sampler_values  = snapshot.samplers;
+		stage.samplers        = prepared->samplers;
+		stage.image_set_epoch = texture_cache.ImageSetEpoch();
+		stage.touched_tick    = texture_cache.m_gc_tick;
+		stage.images.resize(prepared->images.size());
+		stage.image_versions.resize(prepared->images.size());
+		for (size_t i = 0; i < prepared->images.size(); i++) {
+			const auto& binding = prepared->images[i];
+			auto&       copy    = stage.images[i];
+			copy.image_id       = binding.image_id;
+			copy.image_view     = binding.image_view;
+			copy.desc           = binding.desc;
+			copy.layout         = binding.layout;
+			copy.mip_views.clear();
+			copy.lookup             = nullptr;
+			copy.reused             = false;
+			stage.image_versions[i] = 0;
+			if (!binding.image_id) {
+				continue;
+			}
+			// Only images the commit left in their read layouts, that the draw does not also
+			// render to or write, and whose state the version follows: depth images and their
+			// color twins and copies are refreshed from each other when acquired.
+			const auto* image = texture_cache.m_slot_images.try_get(binding.image_id);
+			if (image == nullptr || !image->registered || image->version == nullptr ||
+			    image->binding.needs_rebind || image->binding.is_target ||
+			    image->binding.force_general || image->binding.shader_write ||
+			    image->info.IsDepth() || image->is_depth_copy || image->depth_id ||
+			    binding.image_view == nullptr ||
+			    binding.desc.type != TextureCache::BindingType::Texture ||
+			    !ImageReadReady(*image, binding)) {
+				// Not stored again until the next tick.
+				stored.stage_count  = 0;
+				stored.refused_tick = texture_cache.m_gc_tick;
+				return;
+			}
+			stage.image_versions[i] = texture_cache.ImageVersion(binding.image_id);
+		}
 	}
 }
 
@@ -2358,8 +2603,26 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	if (uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
-	for (auto* stage: stages) {
-		RebindImages(*stage);
+	// The images taken from draw templates that changed are looked up again first, as
+	// PrepareBindings() would have; such a lookup can replace an image another binding took from
+	// its template, so the check repeats until nothing changes.
+	std::array<bool, 4> rebind {};
+	EXIT_IF(stages.size() > rebind.size());
+	for (bool settled = false; !settled;) {
+		settled = true;
+		for (size_t i = 0; i < stages.size(); i++) {
+			if (stages[i]->template_stage != nullptr && !CheckTemplateImages(*stages[i])) {
+				rebind[i] = true;
+				settled   = false;
+			}
+		}
+	}
+	for (size_t i = 0; i < stages.size(); i++) {
+		if (stages[i]->template_stage == nullptr || rebind[i]) {
+			// Such a stage no longer binds what its template holds (the draw stores it again).
+			stages[i]->template_stage = nullptr;
+			RebindImages(*stages[i]);
+		}
 	}
 	auto& cache = m_context.GetTextureCache();
 	for (auto& target: colors) {
@@ -2482,8 +2745,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 			binding.layout = image.backing.state.layout;
 		};
-		for (auto& binding: descriptors.images) {
-			transit(binding);
+		for (size_t i = 0; i < descriptors.images.size(); i++) {
+			// Images taken from a draw template are in their read layouts already.
+			if (i >= 64u || ((descriptors.template_images >> i) & 1u) == 0) {
+				transit(descriptors.images[i]);
+			}
 		}
 		for (auto* binding: descriptors.table_images) {
 			transit(*binding);
