@@ -921,12 +921,13 @@ bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return IsGpuCleanBacking(vaddr, size) && TryReadBacking(vaddr, data, size);
 }
 
-bool GpuCleanBackingEquals(uint64_t vaddr, const void* expected, uint64_t size) {
+bool GpuCleanBackingEquals(uint64_t vaddr, const void* expected, uint64_t size,
+                           bool (*equal)(const void*, const void*, uint64_t)) {
 	if (!IsGpuCleanBacking(vaddr, size)) {
 		return false;
 	}
 	if (const void* backing = FindBackingPointer(vaddr, size); backing != nullptr) {
-		return std::memcmp(backing, expected, size) == 0;
+		return equal != nullptr ? equal(backing, expected, size) : std::memcmp(backing, expected, size) == 0;
 	}
 	// A range over several mappings compares a copy.
 	thread_local std::vector<uint8_t> bytes;

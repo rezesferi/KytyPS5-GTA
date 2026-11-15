@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/execHelpers.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/nativeRayTracing.h"
@@ -1033,8 +1034,9 @@ bool GuestReadLog::StillValid() const {
 			continue;
 		}
 		// As specialization memory is read on the execution thread: GPU-owned bytes fail. The
-		// bytes compare in place: large reads are the key arrays of bindless tables.
-		if (!Libs::LibKernel::Memory::GpuCleanBackingEquals(entry.address, recorded, entry.size)) {
+		// bytes compare in place: large reads are the key arrays of bindless tables (GTA V's are
+		// 2 MB, read by four operations a frame), compared by the helpers too.
+		if (!Libs::LibKernel::Memory::GpuCleanBackingEquals(entry.address, recorded, entry.size, ParallelEqual)) {
 			return false;
 		}
 	}

@@ -157,8 +157,10 @@ void                   NoteGameFree(uint64_t vaddr, uint64_t size);
 // The texture offload / hot reads are about to take [backing, backing + size) of the backing view: the pages read back
 // there are no longer locked.
 void                   DropHotReadsBacking(uint64_t backing, uint64_t size);
-// Whether TryReadGpuCleanBacking() would read the size bytes at expected, compared in place.
-[[nodiscard]] bool GpuCleanBackingEquals(uint64_t vaddr, const void* expected, uint64_t size);
+// Whether TryReadGpuCleanBacking() would read the size bytes at expected, compared in place (by
+// `equal` when given, else memcmp).
+[[nodiscard]] bool GpuCleanBackingEquals(uint64_t vaddr, const void* expected, uint64_t size,
+                                         bool (*equal)(const void*, const void*, uint64_t) = nullptr);
 // GPU threads: whether a direct load of the range may fault because the GPU owns its pages.
 bool                   MayFaultOnGpuRead(uint64_t vaddr, uint64_t size);
 // Any thread, lock-free: whether a tracking region the range touches may hold bytes the GPU
