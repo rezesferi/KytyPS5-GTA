@@ -592,6 +592,19 @@ private:
 	// (0 without one), the templates, and the template steps of ExecutePreparedDraw().
 	uint64_t                           m_draw_resource_key = 0;
 	std::unique_ptr<DrawTemplateTable> m_draw_templates;
+	// The read-only storage buffer views the stages of the draw being bound obtained, while it binds
+	// them (see RebindBuffers()): the stages of a draw often bind the same ranges, and nothing runs
+	// between their lookups that changes what one finds.
+	struct DrawBufferView {
+		uint64_t                 address = 0;
+		uint64_t                 size    = 0;
+		uint32_t                 flags   = 0;
+		uint32_t                 offset  = 0;
+		vk::DescriptorBufferInfo view;
+	};
+	std::array<DrawBufferView, 16> m_draw_buffer_views {};
+	uint32_t                       m_draw_buffer_view_count = 0;
+	bool                           m_draw_buffer_views_on   = false;
 	// Resolve thread: the context and user configuration keys of the last register snapshots a
 	// state key was made for (DrawStateKey()), by snapshot id.
 	uint64_t m_state_key_context_id     = 0;

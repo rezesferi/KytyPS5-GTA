@@ -2416,8 +2416,32 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;
 		uint32_t buffer_offset = 0;
-		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-		                                              resource, buffer_offset);
+		const auto& source = prepared.buffer_sources[index];
+		// The same read-only range of an earlier stage of the draw, with the same alignment and
+		// view kind, finds the same buffer and offset.
+		const uint32_t flags = (resource.uniform_index != UINT32_MAX ? 1u : 0u) |
+		                       (resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()) ? 2u : 0u);
+		const bool     share = m_draw_buffer_views_on && !resource.written && source.address != 0 && source.size != 0;
+		const DrawBufferView* shared = nullptr;
+		if (share) {
+			for (uint32_t i = 0; i < m_draw_buffer_view_count; i++) {
+				const auto& view = m_draw_buffer_views[i];
+				if (view.address == source.address && view.size == source.size && view.flags == flags) {
+					shared = &view;
+					break;
+				}
+			}
+		}
+		if (shared != nullptr) {
+			prepared.buffers[index] = shared->view;
+			buffer_offset           = shared->offset;
+		} else {
+			prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset);
+			if (share && m_draw_buffer_view_count < m_draw_buffer_views.size()) {
+				m_draw_buffer_views[m_draw_buffer_view_count++] = {source.address, source.size, flags, buffer_offset,
+				                                                   prepared.buffers[index]};
+			}
+		}
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
@@ -2649,9 +2673,12 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	}
 	// Discovery can read back PS5 metadata and submit the scheduler. Reserve draw buffers only
 	// after image identities are final; attachment layout transitions follow buffer alias copies.
+	m_draw_buffer_view_count = 0;
+	m_draw_buffer_views_on   = DrawStateTemplatesEnabled();
 	for (auto* stage: stages) {
 		RebindBuffers(*stage);
 	}
+	m_draw_buffer_views_on = false;
 }
 
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
