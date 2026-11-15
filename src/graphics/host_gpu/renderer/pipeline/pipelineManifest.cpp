@@ -2213,20 +2213,24 @@ void ForEachUnrealShader(std::span<const uint8_t> archive, Found&& found) {
 	}
 }
 
-// What an Unreal Engine package (.pak, versions 10 and 11, index not encrypted) holds that has
-// shaders: `read(offset, size, out)` reads the package, of `size` bytes. Calls `archive` with each
-// shader archive (.ushaderbytecode) stored as it is, and `assets` with each asset (.uexp, .uasset,
-// .umap, .bin) stored as it is or compressed with zlib, inflated (its shaders are found compressed
-// by FindCompressedShaders(), but not inside the zlib streams).
+// What an Unreal Engine package (.pak, versions 3 to 7 and 10 to 11, index not encrypted) holds that
+// has shaders: `read(offset, size, out)` reads the package, of `size` bytes. Calls `archive` with
+// each shader archive (.ushaderbytecode) stored as it is, and `assets` with each asset (.uexp,
+// .uasset, .umap) and each .bin (the global shaders) compressed with zlib, inflated, or stored as it
+// is (assets up to 512 KB: the materials, which keep their shaders inline, but not the textures and
+// meshes). Its shaders are found compressed by FindCompressedShaders(), but not inside the zlib
+// streams. Returns whether the index was read.
 template <typename Read, typename Archive, typename Assets>
-void ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& assets) {
-	// The footer: encryption key, whether the index is encrypted (17 bytes), the magic, the
-	// version, the index's offset and size, its hash, and the names of the compression methods.
-	constexpr uint32_t   Magic = 0x5A6F12E1u;
+bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& assets) {
+	// The footer: (from version 7, encryption key) whether the index is encrypted (from version
+	// 4), the magic, the version, the index's offset and size, its hash and (from version 8) the
+	// names of the compression methods.
+	constexpr uint32_t   Magic    = 0x5A6F12E1u;
+	constexpr uint64_t   MaxAsset = 512u << 10u;
 	std::vector<uint8_t> data;
 	const auto           tail = std::min<uint64_t>(size, 1024);
 	if (!read(size - tail, tail, data)) {
-		return;
+		return false;
 	}
 	size_t magic = 0;
 	for (size_t at = data.size() >= 24 ? data.size() - 24 : 0; at > 17 && magic == 0; at--) {
@@ -2239,28 +2243,105 @@ void ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 	const auto index_offset = footer.Get<uint64_t>();
 	const auto index_size   = footer.Get<uint64_t>();
 	footer.Skip(20);
-	// The compression methods, by index from 1.
-	std::array<bool, 6> zlib {};
-	for (size_t method = 1; method < zlib.size() && footer.Skip(0) && footer.data.size() - footer.at >= 32;
+	// The compression methods: by index from 1 from version 8, flags before (zlib is 1).
+	std::array<bool, 6> zlib {false, version < 8};
+	for (size_t method = 1; version >= 8 && method < zlib.size() && footer.Skip(0) &&
+	                        footer.data.size() - footer.at >= 32;
 	     method++) {
 		const auto* name = reinterpret_cast<const char*>(data.data() + footer.at);
 		zlib[method]     = std::string_view(name, strnlen(name, 32)) == "Zlib";
 		footer.Skip(32);
 	}
-	if (magic == 0 || data[magic - 1] != 0 || (version != 10 && version != 11) || index_offset > size ||
-	    index_size > size - index_offset || index_size > (256u << 20u) || !read(index_offset, index_size, data)) {
-		return;
+	const bool legacy = version >= 3 && version <= 7;
+	if (magic == 0 || (version >= 4 && data[magic - 1] != 0) || (!legacy && version != 10 && version != 11) ||
+	    index_offset > size || index_size > size - index_offset || index_size > (256u << 20u) ||
+	    !read(index_offset, index_size, data)) {
+		return false;
+	}
+	std::vector<uint8_t> entry_data;
+	std::vector<uint8_t> inflated;
+	// An entry: its name, the offset of its header, its size, stored size, compression method
+	// and number of blocks.
+	const auto visit = [&](std::string name, uint64_t offset, uint64_t length, uint64_t stored, uint32_t method,
+	                       uint64_t blocks) {
+		std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		const bool is_archive = name.ends_with(".ushaderbytecode");
+		const bool is_global  = name.ends_with(".bin");
+		const bool is_asset   = name.ends_with(".uexp") || name.ends_with(".uasset") || name.ends_with(".umap");
+		// The data follows the entry's header: offset, sizes, method, hash, the blocks (start
+		// and end, from the header from version 5, from the package's start before) when
+		// compressed, flags and block size.
+		const uint64_t header = 8 + 8 + 8 + 4 + 20 + (method != 0 ? 4 + 16 * blocks : 0) + 1 + 4;
+		const bool     stored_archive = is_archive && method == 0;
+		const bool     readable_asset = (is_global || (is_asset && (method != 0 || length <= MaxAsset))) &&
+		                            (method == 0 || (method < zlib.size() && zlib[method]));
+		if ((!stored_archive && !readable_asset) || offset > size || stored > size - offset ||
+		    header > size - offset - stored || length > (256u << 20u) || !read(offset, header + stored, entry_data)) {
+			return;
+		}
+		SpanReader copy {entry_data, 8};
+		if (copy.Get<uint64_t>() != stored || copy.Get<uint64_t>() != length) {
+			return;
+		}
+		if (method == 0) {
+			const auto stored_data = std::span<const uint8_t>(entry_data).subspan(header);
+			is_archive ? archive(stored_data) : assets(stored_data);
+			return;
+		}
+		copy.Skip(4 + 20 + 4);
+		inflated.resize(length);
+		const uint64_t base   = version < 5 ? offset : 0;
+		uint64_t       filled = 0;
+		for (uint64_t block = 0; block < blocks && copy.ok; block++) {
+			const auto start = copy.Get<uint64_t>() - base;
+			const auto end   = copy.Get<uint64_t>() - base;
+			if (start < header || end < start || end > entry_data.size() || end - start > INT32_MAX) {
+				break;
+			}
+			const auto out = stbi_zlib_decode_buffer(
+			    reinterpret_cast<char*>(inflated.data() + filled), static_cast<int>(length - filled),
+			    reinterpret_cast<const char*>(entry_data.data() + start), static_cast<int>(end - start));
+			if (out <= 0) {
+				break;
+			}
+			filled += static_cast<uint64_t>(out);
+		}
+		assets(std::span<const uint8_t>(inflated).first(filled));
+	};
+	SpanReader index {data};
+	index.String();
+	if (legacy) {
+		// The index: mount point and entries, each its name, then as in its header (offset,
+		// sizes, method, hash, the blocks when compressed, flags and block size).
+		const auto entries = index.Get<uint32_t>();
+		for (uint32_t entry = 0; entry < entries && index.ok; entry++) {
+			auto           name   = index.String();
+			const auto     offset = index.Get<uint64_t>();
+			const auto     stored = index.Get<uint64_t>();
+			const auto     length = index.Get<uint64_t>();
+			const auto     method = index.Get<uint32_t>();
+			uint64_t       blocks = 0;
+			index.Skip(20);
+			if (method != 0) {
+				blocks = index.Get<uint32_t>();
+				index.Skip(16 * blocks);
+			}
+			const bool encrypted = index.Get<uint8_t>() != 0;
+			index.Skip(4);
+			if (index.ok && !encrypted && method < zlib.size()) {
+				visit(std::move(name), offset, length, stored, method, blocks);
+			}
+		}
+		return index.ok;
 	}
 	// The index: mount point, entries, path hash index, full directory index (where the names
 	// are), and the entries, encoded.
-	SpanReader index {data};
-	index.String();
 	index.Skip(4 + 8);
 	if (index.Get<uint32_t>() != 0) {
 		index.Skip(8 + 8 + 20);
 	}
 	if (index.Get<uint32_t>() == 0) {
-		return;
+		return false;
 	}
 	const auto directory_offset = index.Get<uint64_t>();
 	const auto directory_size   = index.Get<uint64_t>();
@@ -2270,24 +2351,18 @@ void ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 	std::vector<uint8_t> directory;
 	if (!index.Skip(encoded_size) || directory_offset > size || directory_size > size - directory_offset ||
 	    directory_size > (256u << 20u) || !read(directory_offset, directory_size, directory)) {
-		return;
+		return false;
 	}
-	const auto           encoded = std::span<const uint8_t>(data).subspan(encoded_at, encoded_size);
-	std::vector<uint8_t> entry_data;
-	std::vector<uint8_t> inflated;
-	SpanReader           names {directory};
-	const auto           folders = names.Get<uint32_t>();
+	const auto encoded = std::span<const uint8_t>(data).subspan(encoded_at, encoded_size);
+	SpanReader names {directory};
+	const auto folders = names.Get<uint32_t>();
 	for (uint32_t folder = 0; folder < folders && names.ok; folder++) {
 		names.String();
 		const auto files = names.Get<uint32_t>();
 		for (uint32_t file = 0; file < files && names.ok; file++) {
 			auto       name  = names.String();
 			const auto entry = names.Get<int32_t>();
-			std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			const bool is_archive = name.ends_with(".ushaderbytecode");
-			const bool is_asset   = name.ends_with(".uexp") || name.ends_with(".uasset") || name.ends_with(".umap") ||
-			                      name.ends_with(".bin");
-			if (entry < 0 || (!is_archive && !is_asset)) {
+			if (entry < 0) {
 				continue;
 			}
 			// An encoded entry: flags (compression method, encryption, block count, and which
@@ -2296,52 +2371,18 @@ void ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 			SpanReader     reader {encoded, static_cast<size_t>(entry)};
 			const auto     flags  = reader.Get<uint32_t>();
 			const auto     method = (flags >> 23u) & 0x3fu;
-			const auto     blocks = (flags >> 6u) & 0xffffu;
 			const uint64_t offset = (flags & (1u << 31u)) != 0 ? reader.Get<uint32_t>() : reader.Get<uint64_t>();
 			const uint64_t length = (flags & (1u << 30u)) != 0 ? reader.Get<uint32_t>() : reader.Get<uint64_t>();
 			uint64_t       stored = length;
 			if (method != 0) {
 				stored = (flags & (1u << 29u)) != 0 ? reader.Get<uint32_t>() : reader.Get<uint64_t>();
 			}
-			// The data follows the entry's header: offset, sizes, method, hash, the blocks
-			// (start and end from the header) when compressed, flags and block size.
-			const uint64_t header = 8 + 8 + 8 + 4 + 20 + (method != 0 ? 4 + 16 * uint64_t {blocks} : 0) + 1 + 4;
-			const bool     stored_archive = is_archive && method == 0;
-			const bool     readable_asset = is_asset && (method == 0 || (method < zlib.size() && zlib[method]));
-			if (!reader.ok || (!stored_archive && !readable_asset) || (flags & (1u << 22u)) != 0 || offset > size ||
-			    stored > size - offset || header > size - offset - stored || length > (256u << 20u) ||
-			    !read(offset, header + stored, entry_data)) {
-				continue;
+			if (reader.ok && (flags & (1u << 22u)) == 0) {
+				visit(std::move(name), offset, length, stored, method, (flags >> 6u) & 0xffffu);
 			}
-			SpanReader copy {entry_data, 8};
-			if (copy.Get<uint64_t>() != stored || copy.Get<uint64_t>() != length) {
-				continue;
-			}
-			if (method == 0) {
-				const auto stored_data = std::span<const uint8_t>(entry_data).subspan(header);
-				is_archive ? archive(stored_data) : assets(stored_data);
-				continue;
-			}
-			copy.Skip(4 + 20 + 4);
-			inflated.resize(length);
-			uint64_t filled = 0;
-			for (uint32_t block = 0; block < blocks && copy.ok; block++) {
-				const auto start = copy.Get<uint64_t>();
-				const auto end   = copy.Get<uint64_t>();
-				if (start < header || end < start || end > entry_data.size() || end - start > INT32_MAX) {
-					break;
-				}
-				const auto out = stbi_zlib_decode_buffer(
-				    reinterpret_cast<char*>(inflated.data() + filled), static_cast<int>(length - filled),
-				    reinterpret_cast<const char*>(entry_data.data() + start), static_cast<int>(end - start));
-				if (out <= 0) {
-					break;
-				}
-				filled += static_cast<uint64_t>(out);
-			}
-			assets(std::span<const uint8_t>(inflated).first(filled));
 		}
 	}
+	return names.ok;
 }
 
 // Unity's Shader objects (2021.3 and later) keep each platform's code compressed with LZ4 in a blob,
@@ -2717,23 +2758,27 @@ bool PipelineCache::ScanGameFiles(const std::stop_token&                        
 		bytes += done;
 		return done == size;
 	};
+	// Whether the package's index (or the whole loose archive) was read.
 	const auto search_unreal = [&](const std::filesystem::path& path, const std::string& extension) {
 		Common::File file;
 		if (!file.Open(path, Common::File::Mode::Read)) {
-			return;
+			return false;
 		}
 		const auto read = [&](uint64_t offset, uint64_t size, std::vector<uint8_t>& out) {
 			return read_file(file, offset, size, out);
 		};
 		std::vector<uint8_t> archive;
 		if (extension == ".pak") {
-			ForEachUnrealEntry(file.Size(), read, search_archive, [&](std::span<const uint8_t> asset) {
+			return ForEachUnrealEntry(file.Size(), read, search_archive, [&](std::span<const uint8_t> asset) {
 				search(asset);
 				FindCompressedShaders(asset, archive, [&](std::span<const uint8_t> shader) { search(shader); });
 			});
-		} else if (read(0, file.Size(), archive)) {
-			search_archive(archive);
 		}
+		if (!read(0, file.Size(), archive)) {
+			return false;
+		}
+		search_archive(archive);
+		return true;
 	};
 	// Unity: the Shader objects of a serialized file or a bundle.
 	const auto search_unity = [&](const std::filesystem::path& path) {
@@ -2782,9 +2827,10 @@ bool PipelineCache::ScanGameFiles(const std::stop_token&                        
 			auto extension = Common::PathToString(path.extension());
 			std::ranges::transform(extension, extension.begin(),
 			                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			if (extension == ".pak" || extension == ".ushaderbytecode") {
-				search_unreal(path, extension);
-			} else if (extension == ".bundle" || extension == ".unity3d" || extension == ".assets") {
+			if ((extension == ".pak" || extension == ".ushaderbytecode") && search_unreal(path, extension)) {
+				continue; // Read through its index instead of sampled.
+			}
+			if (extension == ".bundle" || extension == ".unity3d" || extension == ".assets") {
 				search_unity(path);
 			}
 			auto& kind = kinds[extension];
