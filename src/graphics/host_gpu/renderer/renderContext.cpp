@@ -1007,6 +1007,26 @@ bool RenderContext::AddBufferTable(const ShaderBufferResource& table) {
 	return true;
 }
 
+bool RenderContext::RayQueryTableVsharp(const ShaderStageRuntime& runtime, uint32_t table, ShaderBufferResource& vsharp) {
+	const auto& buffers = runtime.resources->buffers;
+	if ((table & ShaderRecompiler::IR::ShaderInfo::RayQuerySrtVsharp) == 0) {
+		if (table >= buffers.size()) {
+			return false;
+		}
+		vsharp = DecodeNativeDescriptor<ShaderBufferResource>(buffers[table]);
+		return true;
+	}
+	const auto& srt   = runtime.resources->flattened_srt;
+	const auto  first = table & ~ShaderRecompiler::IR::ShaderInfo::RayQuerySrtVsharp;
+	if (uint64_t {first} + 4u > srt.size()) {
+		return false;
+	}
+	for (uint32_t dword = 0; dword < 4u; dword++) {
+		vsharp.fields[dword] = srt[first + dword];
+	}
+	return true;
+}
+
 bool RenderContext::AddRayTracingReach(const ShaderStageRuntime& runtime) {
 	const auto&                  program = runtime.module->info;
 	const auto&                  reach   = program.info.ray_query_reach;
@@ -1053,12 +1073,13 @@ bool RenderContext::AddRayTracingReach(const ShaderStageRuntime& runtime) {
 	for (uint32_t test = 0; test < reach[0]; test++) {
 		const auto material = reach[1u + test * 2u];
 		const auto table    = reach[2u + test * 2u];
-		if (material >= buffers.size() || table >= buffers.size()) {
+		ShaderBufferResource table_vsharp;
+		if (material >= buffers.size() || !RayQueryTableVsharp(runtime, table, table_vsharp)) {
 			return false;
 		}
 		const auto records = DecodeNativeDescriptor<ShaderBufferResource>(buffers[material]);
 		add(records.Base48(), records.GetSize());
-		if (!AddBufferTable(DecodeNativeDescriptor<ShaderBufferResource>(buffers[table]))) {
+		if (!AddBufferTable(table_vsharp)) {
 			return false;
 		}
 	}

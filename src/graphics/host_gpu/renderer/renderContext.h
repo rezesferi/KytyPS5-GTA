@@ -167,6 +167,9 @@ private:
 	// tests. False when the host cannot tell them (the TLAS is not one it built, the extent of a
 	// BLAS is not known); the caller holds m_mapped_ranges_mutex.
 	[[nodiscard]] bool AddRayTracingReach(const ShaderStageRuntime& runtime);
+	// The V# of a buffer table of ShaderInfo::ray_query_reach.
+	[[nodiscard]] bool RayQueryTableVsharp(const ShaderStageRuntime& runtime, uint32_t table,
+	                                       ShaderBufferResource& vsharp);
 	// The address of the header of the guest TLAS a program traces, and where the program reads
 	// it from when that is guest memory (else 0); false when the host cannot read it.
 	[[nodiscard]] bool GuestTlasHeader(const ShaderStageRuntime& runtime, const NativeRayTracing::TlasSource& source,
