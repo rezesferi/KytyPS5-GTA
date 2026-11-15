@@ -674,6 +674,14 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			if (first == 0 || bytes == 0) {
 				continue;
 			}
+			// A table of V#s (GTA V's buffer table: 131 072 entries, the same for every frame) is
+			// decoded again only when its bytes change.
+			if (table.stride == sizeof(records.fields) && table.offset == 0) {
+				if (!AddBufferTable(records)) {
+					return false;
+				}
+				continue;
+			}
 			// The V# of each record, from guest memory that the GPU did not write.
 			if (bytes > MaxBufferBytes || !m_mapped_ranges.Contains(first, bytes) ||
 			    m_buffer_cache.IsRegionGpuModified(first, bytes)) {
